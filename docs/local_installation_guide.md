@@ -42,8 +42,8 @@
 1. **下载项目源码**：
    - 若熟悉 Git，在终端执行：
      ```bash
-     git clone https://github.com/abysschaos/kaggle-moss-lora-pipeline.git
-     cd kaggle-moss-lora-pipeline
+     git clone https://github.com/abysschaos/lohnaz-trainer.git
+     cd lohnaz-trainer
      ```
    - 若不熟悉 Git，直接在 GitHub 页面点击绿色的 **Code -> Download ZIP**，下载后解压到没有中文特殊乱码的磁盘路径。
 2. **执行一键安装**：

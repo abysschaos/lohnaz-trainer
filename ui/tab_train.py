@@ -3,8 +3,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from core.presets import PRESETS
-from .theme import PALETTE
+from .theme import PALETTE, resolve_preset_button_bg
 from .widgets import FlatButton, HoverTooltip, ScrollableFrame, SegmentedSelector, ToggleButton
 
 
@@ -68,7 +67,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
 
     tk.Label(
         preset_card,
-        text="💡 一键载入黄金调参场景模板 (9 套预设即点即用 · 悬浮参数名可看中文说明)",
+        textvariable=app.var_preset_section_title,
         bg=c["bg_dark"],
         fg=c["accent_blue"],
         font=(c["font_family"], 9, "bold"),
@@ -107,29 +106,9 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     HoverTooltip(lbl_target, target_tip)
     HoverTooltip(seg_target, target_tip)
 
-    row1 = tk.Frame(preset_card, bg=c["bg_dark"])
-    row1.pack(fill=tk.X, pady=(0, 4))
-    row2 = tk.Frame(preset_card, bg=c["bg_dark"])
-    row2.pack(fill=tk.X)
-
-    for preset in PRESETS:
-        target_row = row1 if preset["row"] == 1 else row2
-        fg_color = c.get(preset["fg_key"], c["text_main"])
-        active_bg = c.get(preset["active_bg_key"], c["accent_blue"])
-        btn = FlatButton(
-            target_row,
-            text=preset["label"],
-            bg=preset["bg"],
-            fg=fg_color,
-            hover_bg=c["input_bg"] if preset["bg"] != "#45475a" else "#52556b",
-            pressed_bg=active_bg,
-            font=(c["font_family"], 8, "bold"),
-            pady=4,
-            command=lambda pid=preset["id"]: app.apply_preset(pid),
-        )
-        btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        app.preset_buttons[preset["id"]] = btn
-        app._preset_base_styles[preset["id"]] = (preset["bg"], fg_color, active_bg)
+    app.preset_buttons_container = tk.Frame(preset_card, bg=c["bg_dark"])
+    app.preset_buttons_container.pack(fill=tk.X)
+    rebuild_preset_buttons(app)
 
     preset_note = tk.Label(
         preset_card,
@@ -195,7 +174,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         font=(c["font_family"], 8, "bold"),
         padx=8,
         pady=3,
-        command=lambda: app.select_tab(1),
+        command=lambda: app.select_tab("dataset"),
     ).pack(side=tk.RIGHT, padx=(4, 0))
 
     FlatButton(
@@ -239,7 +218,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     btn_align = FlatButton(
         hp_hdr,
         text="📐 一键对齐推荐步数",
-        bg="#45475a",
+        bg=c["border"],
         fg=c["accent_blue"],
         font=(c["font_family"], 8, "bold"),
         padx=8,
@@ -260,7 +239,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         command=app.preview_cli_command,
     )
     btn_cli.pack(side=tk.RIGHT)
-    HoverTooltip(btn_cli, "查看当前所有界面选项对应的完整 train_local.py CLI 命令行，支持一键复制用于排查或脚本自动化。")
+    HoverTooltip(btn_cli, "查看当前所有界面选项对应的完整等效 CLI 训练命令行，支持一键复制用于排查或脚本自动化。")
 
     app.cloud_hw_banner = tk.Label(
         hp_card,
@@ -282,9 +261,9 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     hp_grid.columnconfigure(1, weight=1)
     hp_grid.columnconfigure(3, weight=1)
 
-    _add_labeled_combo(
+    app.cb_precision = _add_labeled_combo(
         hp_grid, 0, 0, "训练精度 (Precision):", app.var_precision, ["bf16", "fp16"],
-        tip="RTX 30/40/50 系强烈推荐 bf16；老卡（如 Turing/T4）后端自动降级 fp16。",
+        tip="MOSS 推荐 bf16；Anima/Krea 2 可选 bf16 / int8 / nf4 / auto（Anima/Krea2 禁 fp8）。",
     )
     _add_labeled_combo(
         hp_grid, 0, 2, "底座量化 (Base Prec):", app.var_base_precision,
@@ -312,11 +291,11 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         tip="前置潜向量提取阶段，默认 cuda 几秒即完成并释放。",
     )
 
-    cb_algo = _add_labeled_combo(
+    app.cb_algo = _add_labeled_combo(
         hp_grid, 3, 0, "微调算法 (Algo):", app.var_algo, ["lora", "loha", "lokr", "oft", "tlora"],
         tip="通用选 lora；高密度多风格可试 loha；满秩细腻画风/像素推荐 lokr（R10000 F8 Full）；几何保真可选 oft / 奇异值裁剪可选 tlora。",
     )
-    cb_algo.bind("<<ComboboxSelected>>", lambda _e: (app.on_dynamic_controls_changed(), app.recalculate_math()))
+    app.cb_algo.bind("<<ComboboxSelected>>", lambda _e: (app.on_dynamic_controls_changed(), app.recalculate_math()))
     _add_labeled_entry(
         hp_grid, 3, 2, "LoRA Rank (维度秩):", app.var_rank,
         tip="单人角色推荐 24（稀缺小图集防过拟合选 16 + Alpha=8.0）；单画风/概念选 32；多人物或多画风混合建议 48。",
@@ -386,10 +365,22 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     app.cb_mu.bind("<<ComboboxSelected>>", lambda _e: app.recalculate_math())
     app.cb_mu.bind("<KeyRelease>", lambda _e: app.recalculate_math())
 
-    _add_labeled_entry(
-        hp_grid, 9, 0, "每 N 步存盘:", app.var_save_every,
-        tip="每隔多少步保存一次检查点并自动同步至 output/<LoRA名>/。",
+    app.lbl_save_every = ttk.Label(hp_grid, text="每 N 步存盘:")
+    app.lbl_save_every.grid(row=9, column=0, sticky="w", padx=4, pady=3)
+    ent_save_every = tk.Entry(
+        hp_grid,
+        textvariable=app.var_save_every,
+        bg=c["input_bg"],
+        fg=c["text_main"],
+        insertbackground=c["text_main"],
+        relief=tk.FLAT,
+        font=("Consolas", 9),
+        width=18,
     )
+    ent_save_every.grid(row=9, column=1, sticky="ew", padx=(4, 10), pady=3)
+    save_tip = "Kohaku 按步数存盘；Fizgig 按 Epoch 轮数存盘（切至 Fizgig 引擎时自动调整标签提示）。"
+    HoverTooltip(app.lbl_save_every, save_tip)
+    HoverTooltip(ent_save_every, save_tip)
     _add_labeled_combo(
         hp_grid, 9, 2, "导出格式 (Format):", app.var_save_format, ["both", "comfy", "lycoris"],
         tip="推荐 both 同时保存 ComfyUI 原生键名与 LyCORIS/HF 格式。",
@@ -543,9 +534,9 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     opt_row1 = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
     opt_row1.pack(fill=tk.X, pady=(0, 5))
     tk.Label(opt_row1, text="优化器:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
-    cb_opt = ttk.Combobox(opt_row1, textvariable=app.var_optimizer, values=["adamw", "adamw16", "adamw8bit_kernel", "muon"], state="readonly", width=16)
-    cb_opt.pack(side=tk.LEFT, padx=(3, 8))
-    HoverTooltip(cb_opt, "adamw 最省显存；adamw16 为纯正交/全精度兼容回退；muon/8bit_kernel 需切至 GPU 流式显存档位。")
+    app.cb_optimizer = ttk.Combobox(opt_row1, textvariable=app.var_optimizer, values=["adamw", "adamw16", "adamw8bit_kernel", "muon"], state="readonly", width=16)
+    app.cb_optimizer.pack(side=tk.LEFT, padx=(3, 8))
+    HoverTooltip(app.cb_optimizer, "adamw 最省显存；Kohaku 支持 adamw16/muon/8bit_kernel；Fizgig 支持 adamw / adamw8bit / automagic3。")
     tk.Label(opt_row1, text="LR调度:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     ttk.Combobox(opt_row1, textvariable=app.var_lr_scheduler, values=["cosine", "constant"], state="readonly", width=9).pack(side=tk.LEFT, padx=(3, 8))
     tk.Label(opt_row1, text="Warmup(-1自动):", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
@@ -572,6 +563,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     cb_ts = ttk.Combobox(opt_row2, textvariable=app.var_timestep, values=["moss", "uniform", "logit_normal", "slide"], state="readonly", width=12)
     cb_ts.pack(side=tk.LEFT, padx=(3, 0))
     cb_ts.bind("<<ComboboxSelected>>", lambda _e: app.on_dynamic_controls_changed())
+    app.cb_timestep = cb_ts
     HoverTooltip(
         cb_ts,
         "常规锁定 moss；uniform 禁用 Mu；logit_normal 的 Mu 符号与 moss 相反；\n"
@@ -643,6 +635,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
 
     # JSONL 多粒度标注 & 引擎加速行
     caption_accel_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
+    app.caption_accel_row = caption_accel_row
     caption_accel_row.pack(fill=tk.X, pady=(0, 5))
     tk.Label(caption_accel_row, text="标注流:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     cb_cap = ttk.Combobox(caption_accel_row, textvariable=app.var_caption_template, values=["auto", "nl", "mix"], state="readonly", width=6)
@@ -673,6 +666,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
 
     # 训练中出图预览 (8G/6G 强制禁用) & Teacher 防撞脸蒸馏
     preview_teacher_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
+    app.preview_teacher_row = preview_teacher_row
     preview_teacher_row.pack(fill=tk.X, pady=(0, 4))
     tk.Label(preview_teacher_row, text="每N步预览:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     app.cb_sample_every = ttk.Combobox(
@@ -692,6 +686,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     app.lbl_preview_guard.pack(side=tk.LEFT)
 
     teacher_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
+    app.teacher_row = teacher_row
     teacher_row.pack(fill=tk.X)
     tk.Label(teacher_row, text="Teacher蒸馏:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     app.cb_teacher_mode = ttk.Combobox(
@@ -712,3 +707,53 @@ def build_train_tab(parent, app) -> ScrollableFrame:
 
     app.on_dynamic_controls_changed()
     return scroll
+
+
+def rebuild_preset_buttons(app) -> None:
+    """根据当前激活的 EngineAdapter 动态重建 Tab 1 黄金预设按钮网格。"""
+    container = getattr(app, "preset_buttons_container", None)
+    if container is None:
+        return
+    c = PALETTE
+    for child in list(container.winfo_children()):
+        child.destroy()
+
+    app.preset_buttons = {}
+    app._preset_base_styles = {}
+
+    presets = list(app.active_adapter.get_presets() or [])
+    if hasattr(app, "var_preset_section_title"):
+        app.var_preset_section_title.set(
+            f"💡 一键载入黄金调参场景模板 ({len(presets)} 套预设即点即用 · 悬浮参数名可看中文说明)"
+        )
+
+    if not presets:
+        return
+
+    row1_items = [p for p in presets if int(p.get("row", 1) or 1) == 1]
+    row2_items = [p for p in presets if int(p.get("row", 1) or 1) != 1]
+
+    row1 = tk.Frame(container, bg=c["bg_dark"])
+    row1.pack(fill=tk.X, pady=(0, 4 if row2_items else 0))
+    row2 = tk.Frame(container, bg=c["bg_dark"]) if row2_items else None
+    if row2 is not None:
+        row2.pack(fill=tk.X)
+
+    for preset in presets:
+        target_row = row1 if int(preset.get("row", 1) or 1) == 1 or row2 is None else row2
+        bg_color = resolve_preset_button_bg(preset.get("bg", c["input_bg"]), c)
+        fg_color = c.get(preset.get("fg_key", "text_main"), c["text_main"])
+        active_bg = c.get(preset.get("active_bg_key", "accent_blue"), c["accent_blue"])
+        btn = FlatButton(
+            target_row,
+            text=preset.get("label", preset.get("id", "preset")),
+            bg=bg_color,
+            fg=fg_color,
+            pressed_bg=active_bg,
+            font=(c["font_family"], 8, "bold"),
+            pady=4,
+            command=lambda pid=preset["id"]: app.apply_preset(pid),
+        )
+        btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        app.preset_buttons[preset["id"]] = btn
+        app._preset_base_styles[preset["id"]] = (bg_color, fg_color, active_bg)

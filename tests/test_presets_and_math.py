@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.7")
-        self.assertEqual(train_local._load_app_version(), "1.10.7")
+        self.assertEqual(ver, "2.0.0")
+        self.assertEqual(train_local._load_app_version(), "2.0.0")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -638,8 +638,8 @@ class PresetsAndMathTest(unittest.TestCase):
         root.withdraw()
         app = None
         try:
-            # 阻止后台初始化自动覆写本地 local_config.json 与弹出窗口
-            with mock.patch("ui.app.save_local_config"), mock.patch("ui.app.messagebox.showinfo"):
+            # 阻止后台初始化自动覆写/读取本地 local_config.json 与弹出窗口
+            with mock.patch("ui.app.load_local_config", return_value={}), mock.patch("ui.app.save_local_config"), mock.patch("ui.app.messagebox.showinfo"):
                 app = ModernLocalTrainerGUI(root)
                 self.assertEqual(len(app.preset_buttons), 9)
                 for pid in PRESET_ORDER:

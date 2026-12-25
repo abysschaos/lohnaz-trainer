@@ -8,8 +8,8 @@
 
 1. **克隆仓库**
    ```bash
-   git clone https://github.com/abysschaos/kaggle-moss-lora-pipeline.git
-   cd kaggle-moss-lora-pipeline
+   git clone https://github.com/abysschaos/lohnaz-trainer.git
+   cd lohnaz-trainer
    ```
 2. **准备 Python 环境**
    - 建议使用 Python 3.10 ~ 3.12（64-bit）与 CUDA PyTorch 环境，或复用本地 ComfyUI 的高性能 `python.exe`。

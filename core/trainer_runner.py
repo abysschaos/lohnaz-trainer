@@ -315,15 +315,39 @@ def force_kill_process_tree(pid: int) -> None:
         pass
 
 
-def rescue_latest_weights(lora_name: str, output_dir: str, comfy_models_dir: str, copy_to_comfy: bool) -> int:
+def rescue_latest_weights(
+    lora_name: str,
+    output_dir: str,
+    comfy_models_dir: str,
+    copy_to_comfy: bool,
+    *,
+    engine_id: str = "kohaku",
+) -> int:
     """强制中断后自动抢救最新已存盘的阶段权重至专属输出文件夹。"""
     try:
+        name_clean = lora_name.strip() or "my_lora"
+        dest_dir = Path(output_dir) / name_clean
+        if str(engine_id or "kohaku").strip().lower() == "fizgig":
+            import train_fizgig_local
+
+            slug = train_fizgig_local.safe_run_slug(name_clean)
+            run_dir = Path("./workspace/fizgig_runs").resolve() / slug
+            _, latest_ep = train_fizgig_local.archive_fizgig_outputs(
+                run_dir / "output",
+                run_dir,
+                dest_dir,
+                name_clean,
+                comfy_models_dir=comfy_models_dir,
+                copy_to_comfy=copy_to_comfy,
+                quiet=True,
+            )
+            return int(latest_ep or 0)
+
         import train_local
 
-        dest_dir = Path(output_dir) / (lora_name.strip() or "my_lora")
         _, latest_step = train_local.export_and_sync_weights(
             Path("./KohakuMossTrainer").resolve(),
-            lora_name.strip() or "my_lora",
+            name_clean,
             dest_dir,
             comfy_models_dir,
             copy_to_comfy,
@@ -332,3 +356,32 @@ def rescue_latest_weights(lora_name: str, output_dir: str, comfy_models_dir: str
         return int(latest_step or 0)
     except Exception:
         return 0
+
+
+def validate_engine_params(raw: dict, *, model_family: str = "moss", engine_id: str = None) -> tuple:
+    """按二维 (model_family, engine_id) 路由到对应适配器执行超参数校验。"""
+    from .engines import get_adapter
+
+    return get_adapter(model_family, engine_id).validate_params(raw)
+
+
+def build_engine_train_command(
+    cleaned: dict,
+    mode_code: str,
+    subsets_manifest_path=None,
+    train_python: str = "",
+    gpu_device: str = "",
+    *,
+    model_family: str = "moss",
+    engine_id: str = None,
+) -> list:
+    """按二维 (model_family, engine_id) 路由到对应适配器生成本地训练命令。"""
+    from .engines import get_adapter
+
+    return get_adapter(model_family, engine_id).build_local_command(
+        cleaned,
+        mode_code,
+        subsets_manifest_path=subsets_manifest_path,
+        train_python=train_python,
+        gpu_device=gpu_device,
+    )

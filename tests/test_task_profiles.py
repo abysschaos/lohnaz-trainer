@@ -336,11 +336,15 @@ class TaskProfilesTests(unittest.TestCase):
                     app._active_profile_record = None
                     app._active_profile_snapshot = None
 
-                    # 1. 验证 6 个 Tab 与任务档案页挂载正常
+                    # 1. 验证 6 个 Tab 与总工作台首位挂载正常
                     self.assertEqual(len(app.tab_frames), 6)
                     self.assertIn("profiles", app.tab_index_map)
-                    self.assertEqual(app.tab_index_map["profiles"], 4)
-                    self.assertEqual(app.tab_index_map["help"], 5)
+                    self.assertEqual(app.tab_index_map["help"], 0)
+                    self.assertEqual(app.tab_index_map["train"], 1)
+                    self.assertEqual(app.tab_index_map["dataset"], 2)
+                    self.assertEqual(app.tab_index_map["models"], 3)
+                    self.assertEqual(app.tab_index_map["cloud"], 4)
+                    self.assertEqual(app.tab_index_map["profiles"], 5)
                     self.assertTrue(hasattr(app, "profile_tree"))
                     self.assertTrue(hasattr(app, "cb_quick_profile"))
 

@@ -7,11 +7,11 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("OpenMOSS MOSS-Image LoRA Trainer Launcher")]
-[assembly: AssemblyDescription("Zero-console native Windows launcher for OpenMOSS MOSS-Image LoRA Trainer")]
-[assembly: AssemblyProduct("OpenMOSS MOSS-Image LoRA Trainer")]
-[assembly: AssemblyVersion("1.10.7.0")]
-[assembly: AssemblyFileVersion("1.10.7.0")]
+[assembly: AssemblyTitle("Lohnaz Trainer 多引擎 LoRA 训练控制台")]
+[assembly: AssemblyDescription("Zero-console native Windows launcher for Lohnaz Trainer (Kohaku / Fizgig)")]
+[assembly: AssemblyProduct("Lohnaz Trainer")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 static class MossTrainerLauncher
 {
@@ -28,15 +28,15 @@ static class MossTrainerLauncher
             if (!File.Exists(guiScript))
             {
                 MessageBox.Show(
-                    "未找到主程序脚本：\n" + guiScript + "\n\n请将 MOSS_LoRA_Trainer.exe 保持在项目根目录内（如需桌面启动请右键创建快捷方式）。",
-                    "OpenMOSS MOSS-Image LoRA 训练器",
+                    "未找到主程序脚本：\n" + guiScript + "\n\n请将 Lohnaz_Trainer.exe（或兼容入口 MOSS_LoRA_Trainer.exe）保持在项目根目录内（如需桌面启动请右键创建快捷方式）。",
+                    "Lohnaz Trainer 多引擎 LoRA 训练控制台",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
                 return;
             }
 
-            // 1. 优先定位自带 Tkinter + PyTorch CUDA 的完整独立环境（如 ./venv 或完整便携环境）
+            // 1. 优先定位自带 Tkinter + PyTorch CUDA 的完整独立环境（如 ./venv 或分引擎隔离环境）
             string guiPy = ResolveGuiPython(rootDir);
             if (!string.IsNullOrEmpty(guiPy))
             {
@@ -49,9 +49,9 @@ static class MossTrainerLauncher
                 "未检测到带有图形界面库 (Tkinter) 的 Python 环境。\n" +
                 "（注：ComfyUI portable 自带的 python_embeded 通常精简掉了 tkinter，仅用于后端训练，不能直接拉起图形界面。）\n\n" +
                 "是否立即启动一键包内自动配置程序？\n" +
-                "• 如检测到已有 ComfyUI 整合包，支持零重复复用；\n" +
+                "• 如检测到已有 ComfyUI 整合包，支持零重复复用模型；\n" +
                 "• 如为纯净新电脑，将自动往包内拉取独立 Python 3.12 与匹配环境。",
-                "OpenMOSS MOSS-Image LoRA 训练器",
+                "Lohnaz Trainer 多引擎 LoRA 训练控制台",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question
             );
@@ -82,7 +82,7 @@ static class MossTrainerLauncher
         {
             MessageBox.Show(
                 "启动控制台时发生异常：\n" + ex.Message,
-                "OpenMOSS MOSS-Image LoRA 训练器",
+                "Lohnaz Trainer 多引擎 LoRA 训练控制台",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error
             );
@@ -128,7 +128,7 @@ static class MossTrainerLauncher
                     "图形控制台启动失败（退出码 " + proc.ExitCode + "）。\n" +
                     "所用解释器：" + pythonExe + "\n\n" +
                     (string.IsNullOrWhiteSpace(detail) ? "请尝试双击 install_windows.bat 修复包内环境。" : detail),
-                    "OpenMOSS MOSS-Image LoRA 训练器",
+                    "Lohnaz Trainer 多引擎 LoRA 训练控制台",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
@@ -226,8 +226,14 @@ static class MossTrainerLauncher
 
     static string ResolveGuiPython(string rootDir)
     {
-        // 1. 项目包内 ./venv 或 runtime（必须具备 Tkinter）
-        foreach (string rel in new[] { @"venv\Scripts\python.exe", @".venv\Scripts\python.exe", @"runtime\venv\Scripts\python.exe" })
+        // 1. 项目包内分引擎隔离环境（kohaku / fizgig）与 ./venv / runtime（必须具备 Tkinter）
+        foreach (string rel in new[] {
+            @"runtime\engines\kohaku\venv\Scripts\python.exe",
+            @"runtime\engines\fizgig\venv\Scripts\python.exe",
+            @"venv\Scripts\python.exe",
+            @".venv\Scripts\python.exe",
+            @"runtime\venv\Scripts\python.exe"
+        })
         {
             string cand = PreferPythonw(Path.Combine(rootDir, rel));
             if (!string.IsNullOrEmpty(cand) && HasTkinter(cand) && HasTorchPackage(cand)) return cand;

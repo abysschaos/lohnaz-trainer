@@ -4,8 +4,8 @@
 
 | 版本系列 | 维护状态 | 说明 |
 | :--- | :--- | :--- |
-| `1.2.x` | 维护中 | 当前活跃稳定分支（包含安全与引擎兼容性加固） |
-| `< 1.2.0` | 已停止支持 | 请升级至最新 Release 以获取最新补丁 |
+| `2.0.x` | 维护中 | 当前活跃稳定分支（Lohnaz Trainer 多引擎架构与安全加固） |
+| `< 2.0.0` | 已停止支持 | 请升级至最新 Release 以获取最新补丁 |
 
 ---
 
@@ -22,5 +22,5 @@
 如果您在本项目脚本、路径处理、启动器或辅助工具中发现潜在安全问题（例如命令注入、凭证泄露风险、非预期文件写入等）：
 
 1. **请勿在公开 Issue 中直接披露可被利用的细节。**
-2. 请通过 [GitHub Security Advisories](https://github.com/abysschaos/kaggle-moss-lora-pipeline/security/advisories/new) 发起私密安全报告，说明受影响的文件、复现步骤与潜在影响。
+2. 请通过 [GitHub Security Advisories](https://github.com/abysschaos/lohnaz-trainer/security/advisories/new) 发起私密安全报告，说明受影响的文件、复现步骤与潜在影响。
 3. 维护团队将在确认后尽快修复并发布安全更新版本及 `CHANGELOG.md` 说明。

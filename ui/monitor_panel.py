@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from core.config_store import PROJECT_ROOT
+from core.diagnostics_logger import log_app_event
 
 from .theme import PALETTE
 from .widgets import FlatButton, ToggleButton
@@ -18,17 +19,7 @@ class MonitorPanel:
     def __init__(self, parent, root, app):
         self.root = root
         self.app = app
-        c = PALETTE
-        self.card_bg = c["card_bg"]
-        self.bg_dark = c["bg_dark"]
-        self.text_main = c["text_main"]
-        self.text_sub = c["text_sub"]
-        self.accent_blue = c["accent_blue"]
-        self.accent_green = c["accent_green"]
-        self.accent_purple = c["accent_purple"]
-        self.accent_yellow = c["accent_yellow"]
-        self.input_bg = c["input_bg"]
-        self.font_family = c["font_family"]
+        self._sync_palette_attrs()
 
         self.loss_history = []
         self._loss_step_index = {}
@@ -97,12 +88,13 @@ class MonitorPanel:
             tk.Label(box, text=title, bg=self.bg_dark, fg=self.text_sub, font=(self.font_family, 7)).pack(anchor="w")
             tk.Label(box, textvariable=var, bg=self.bg_dark, fg=color, font=("Consolas", 9, "bold")).pack(anchor="w")
 
-        self.progress_canvas = tk.Canvas(chart_card, height=6, bg="#11111b", highlightthickness=0)
+        self.progress_canvas = tk.Canvas(chart_card, height=6, bg=self.surface_deep, highlightthickness=0)
         self.progress_canvas.pack(fill=tk.X, pady=(0, 5))
 
-        self.loss_canvas = tk.Canvas(chart_card, bg="#11111b", highlightbackground=self.input_bg, highlightthickness=1)
+        self.loss_canvas = tk.Canvas(chart_card, bg=self.surface_deep, highlightbackground=self.border, highlightthickness=1)
         self.loss_canvas.pack(fill=tk.BOTH, expand=True)
         self.loss_canvas.bind("<Configure>", self._on_chart_resize)
+        self.loss_canvas.bind("<Destroy>", self._on_canvas_destroy)
 
         # ==================== 下区：实时日志终端控制台 ====================
         log_card = tk.Frame(self.right_paned, bg=self.card_bg)
@@ -120,13 +112,19 @@ class MonitorPanel:
             header_box, text="清空控制台", bg=self.input_bg, fg=self.text_sub,
             font=(self.font_family, 8), padx=7, pady=2, command=self.clear_console,
         ).pack(side=tk.RIGHT)
+        FlatButton(
+            header_box, text="📦 导出日志", bg=self.input_bg, fg=self.accent_yellow,
+            font=(self.font_family, 8, "bold"), padx=8, pady=2,
+            command=lambda: self.app.export_diagnostic_bundle_ui() if hasattr(self.app, "export_diagnostic_bundle_ui") else None,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
-        console_wrap = tk.Frame(log_card, bg="#11111b")
+        console_wrap = tk.Frame(log_card, bg=self.surface_deep, highlightbackground=self.border, highlightthickness=1)
+        self._console_wrap = console_wrap
         console_wrap.pack(fill=tk.BOTH, expand=True)
 
         console_scroll = ttk.Scrollbar(console_wrap, orient="vertical")
         self.console = tk.Text(
-            console_wrap, bg="#11111b", fg="#a6e3a1", insertbackground="#a6e3a1",
+            console_wrap, bg=self.surface_deep, fg=self.console_fg, insertbackground=self.console_fg,
             font=("Consolas", 9), wrap=tk.WORD, yscrollcommand=console_scroll.set, relief=tk.FLAT, padx=6, pady=4,
         )
         console_scroll.config(command=self.console.yview)
@@ -140,29 +138,73 @@ class MonitorPanel:
         self.btn_start = FlatButton(
             btn_bar, text="🚀 启动本地极速训练", bg="#2e7d32", fg="white",
             hover_bg="#388e3c", pressed_bg="#1b5e20",
-            disabledforeground="#cdd6f4",
+            disabledforeground=self.text_main,
             font=(self.font_family, 10, "bold"), pady=8,
             command=self.app.start_training,
         )
         self.btn_start.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
 
         self.btn_pause = FlatButton(
-            btn_bar, text="⏸️ 保存当前进度并暂停", bg="#45475a", fg="white",
+            btn_bar, text="⏸️ 保存当前进度并暂停", bg=self.border, fg=self.text_main,
             hover_bg="#d97706", pressed_bg="#b45309",
-            disabledforeground="#9399b2",
+            disabledforeground=self.text_muted,
             font=(self.font_family, 9, "bold"), pady=8, state=tk.DISABLED,
             command=self.app.pause_and_save_training,
         )
         self.btn_pause.pack(side=tk.LEFT, padx=4, ipadx=12)
 
         self.btn_stop = FlatButton(
-            btn_bar, text="⏹ 强制终止", bg="#45475a", fg="white",
+            btn_bar, text="⏹ 强制终止", bg=self.border, fg=self.text_main,
             hover_bg="#e53935", pressed_bg="#b71c1c",
-            disabledforeground="#9399b2",
+            disabledforeground=self.text_muted,
             font=(self.font_family, 9, "bold"), pady=8, state=tk.DISABLED,
             command=self.app.stop_training,
         )
         self.btn_stop.pack(side=tk.RIGHT, padx=(5, 0), ipadx=12)
+
+    def _sync_palette_attrs(self):
+        c = PALETTE
+        self.card_bg = c["card_bg"]
+        self.bg_dark = c["bg_dark"]
+        self.text_main = c["text_main"]
+        self.text_sub = c["text_sub"]
+        self.accent_blue = c["accent_blue"]
+        self.accent_green = c["accent_green"]
+        self.accent_purple = c["accent_purple"]
+        self.accent_yellow = c["accent_yellow"]
+        self.input_bg = c["input_bg"]
+        self.surface_deep = c["surface_deep"]
+        self.border = c["border"]
+        self.console_fg = c["console_fg"]
+        self.text_muted = c["text_muted"]
+        self.grid_line = c["grid_line"]
+        self.axis_text = c["axis_text"]
+        self.raw_loss_line = c["raw_loss_line"]
+        self.font_family = c["font_family"]
+
+    def apply_theme_colors(self):
+        """原地同步监控看板、画布、控制台与按钮颜色至当前主题。"""
+        self._sync_palette_attrs()
+        try:
+            self.progress_canvas.configure(bg=self.surface_deep)
+            self.loss_canvas.configure(bg=self.surface_deep, highlightbackground=self.border)
+            self._console_wrap.configure(bg=self.surface_deep, highlightbackground=self.border)
+            self.console.configure(bg=self.surface_deep, fg=self.console_fg, insertbackground=self.console_fg)
+        except Exception:
+            pass
+        is_run = bool(getattr(self.app, "is_training", False))
+        self.set_running_state(is_run)
+        if is_run and getattr(self.app, "_pause_requested", False):
+            self.set_pause_pending()
+        self._update_kpi_and_chart()
+
+    def _on_canvas_destroy(self, _event=None):
+        if self._chart_resize_job is not None:
+            try:
+                self.root.after_cancel(self._chart_resize_job)
+            except Exception:
+                pass
+            self._chart_resize_job = None
 
     def apply_initial_sash(self):
         try:
@@ -177,7 +219,7 @@ class MonitorPanel:
     def set_running_state(self, running: bool):
         if running:
             self.btn_start.config(state=tk.DISABLED)
-            self.btn_start.set_colors("#45475a", "white", "#45475a", "#45475a")
+            self.btn_start.set_colors(self.border, self.text_main, self.border, self.border)
             self.btn_pause.config(state=tk.NORMAL, text="⏸️ 保存当前进度并暂停")
             self.btn_pause.set_colors("#d97706", "white", "#f59e0b", "#b45309")
             self.btn_stop.config(state=tk.NORMAL)
@@ -186,20 +228,30 @@ class MonitorPanel:
             self.btn_start.config(state=tk.NORMAL)
             self.btn_start.set_colors("#2e7d32", "white", "#388e3c", "#1b5e20")
             self.btn_pause.config(state=tk.DISABLED, text="⏸️ 保存当前进度并暂停")
-            self.btn_pause.set_colors("#45475a", "white", "#45475a", "#45475a")
+            self.btn_pause.set_colors(self.border, self.text_main, self.border, self.border)
             self.btn_stop.config(state=tk.DISABLED)
-            self.btn_stop.set_colors("#45475a", "white", "#45475a", "#45475a")
+            self.btn_stop.set_colors(self.border, self.text_main, self.border, self.border)
 
     def set_pause_pending(self):
         self.btn_pause.config(state=tk.DISABLED, text="⏳ 正在保存当前步...")
-        self.btn_pause.set_colors("#45475a", "white", "#45475a", "#45475a")
+        self.btn_pause.set_colors(self.border, self.text_main, self.border, self.border)
 
     def clear_console(self):
         self.console.delete("1.0", tk.END)
 
+    def get_console_text(self) -> str:
+        """返回右侧终端控制台全部日志文本。"""
+        try:
+            return self.console.get("1.0", tk.END).strip()
+        except Exception:
+            return ""
+
     def log(self, text: str):
         self.console.insert(tk.END, text)
         self.console.see(tk.END)
+        low = str(text or "").lower()
+        lvl = "ERROR" if ("❌" in text or "traceback" in low or "[error]" in low or "失败" in text) else "INFO"
+        log_app_event(lvl, text)
         if self.app.is_training:
             try:
                 self._try_parse_stdout_metrics(text)
@@ -327,7 +379,7 @@ class MonitorPanel:
             c.create_text(
                 w // 2, h // 2 + 14,
                 text="启动训练后将实时绘制收敛折线图；也可点击右上角【📊 加载当前 LoRA 历史曲线】复盘",
-                fill="#6c7086", font=(self.font_family, 8),
+                fill=self.text_muted, font=(self.font_family, 8),
             )
             return
 
@@ -358,8 +410,8 @@ class MonitorPanel:
             y = pad_t + plot_h * frac
             val = y_max - (y_max - y_min) * frac
             if 0 < i < grid_rows:
-                c.create_line(pad_l, y, w - pad_r, y, fill="#24273a", dash=(3, 4))
-            c.create_text(pad_l - 8, y, text=f"{val:.3f}", anchor="e", fill="#9399b2", font=("Consolas", 8))
+                c.create_line(pad_l, y, w - pad_r, y, fill=self.grid_line, dash=(3, 4))
+            c.create_text(pad_l - 8, y, text=f"{val:.3f}", anchor="e", fill=self.axis_text, font=("Consolas", 8))
 
         grid_cols = min(6, max(2, plot_w // 95))
         for j in range(grid_cols + 1):
@@ -367,8 +419,8 @@ class MonitorPanel:
             x = pad_l + plot_w * frac
             s_val = int(round(min_s + (max_s - min_s) * frac))
             if 0 < j < grid_cols:
-                c.create_line(x, pad_t, x, h - pad_b, fill="#24273a", dash=(3, 4))
-            c.create_text(x, h - pad_b + 12, text=f"{s_val}", anchor="n", fill="#9399b2", font=("Consolas", 8))
+                c.create_line(x, pad_t, x, h - pad_b, fill=self.grid_line, dash=(3, 4))
+            c.create_text(x, h - pad_b + 12, text=f"{s_val}", anchor="n", fill=self.axis_text, font=("Consolas", 8))
 
         def to_xy(s, l_val):
             px = pad_l + ((s - min_s) / (max_s - min_s)) * plot_w
@@ -381,7 +433,7 @@ class MonitorPanel:
             raw_coords.extend([px, py])
 
         if len(raw_coords) >= 4:
-            c.create_line(*raw_coords, fill="#587bb8" if self.var_show_ema.get() else self.accent_blue, width=1.6)
+            c.create_line(*raw_coords, fill=self.raw_loss_line if self.var_show_ema.get() else self.accent_blue, width=1.6)
         elif len(raw_coords) == 2:
             px, py = raw_coords
             c.create_oval(px - 3, py - 3, px + 3, py + 3, fill=self.accent_blue, outline="")
@@ -395,7 +447,7 @@ class MonitorPanel:
 
         lx, ly = to_xy(steps[-1], ema_vals[-1] if (self.var_show_ema.get() and ema_vals) else losses[-1])
         c.create_oval(lx - 6, ly - 6, lx + 6, ly + 6, fill="", outline=self.accent_green, width=1.5)
-        c.create_oval(lx - 3, ly - 3, lx + 3, ly + 3, fill=self.accent_green, outline="#11111b", width=1)
+        c.create_oval(lx - 3, ly - 3, lx + 3, ly + 3, fill=self.accent_green, outline=self.surface_deep, width=1)
 
         badge_text = f"Step {steps[-1]} | Loss {losses[-1]:.4f}"
         bx = min(w - pad_r - 78, max(pad_l + 78, lx - 10))
@@ -407,10 +459,10 @@ class MonitorPanel:
         leg_y = pad_t - 12
         if self.var_show_ema.get():
             c.create_text(leg_x, leg_y, text="━━ 平滑趋势 (EMA)", anchor="e", fill=self.accent_green, font=(self.font_family, 8, "bold"))
-            c.create_text(leg_x - 118, leg_y, text="── 原始 Loss", anchor="e", fill="#749be0", font=(self.font_family, 8))
+            c.create_text(leg_x - 118, leg_y, text="── 原始 Loss", anchor="e", fill=self.raw_loss_line, font=(self.font_family, 8))
         else:
             c.create_text(leg_x, leg_y, text="── 原始 Loss", anchor="e", fill=self.accent_blue, font=(self.font_family, 8, "bold"))
-        c.create_text(pad_l, leg_y, text="Loss", anchor="w", fill="#9399b2", font=("Consolas", 8, "bold"))
+        c.create_text(pad_l, leg_y, text="Loss", anchor="w", fill=self.axis_text, font=("Consolas", 8, "bold"))
 
     def load_metrics_from_path(self, metrics_path: Path, label: str = "", silent: bool = False) -> int:
         """从任意本地或云端回传的 metrics.jsonl 文件加载 Loss/EMA 收敛曲线并刷新图表。"""
@@ -452,13 +504,25 @@ class MonitorPanel:
                 messagebox.showerror("加载曲线失败", f"读取指标文件异常: {err}")
             return 0
 
+    def _resolve_active_metrics_path(self) -> Path:
+        lora_name = (self.app.var_lora_name.get().strip() if hasattr(self.app, "var_lora_name") else "") or "my_lora"
+        adapter = self.app._get_active_adapter() if hasattr(self.app, "_get_active_adapter") else None
+        engine_id = getattr(adapter, "engine_id", "kohaku")
+        if engine_id == "fizgig":
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", lora_name).strip("_") or "my_anima_lora"
+            return PROJECT_ROOT / "workspace" / "fizgig_runs" / slug / "metrics.jsonl"
+        return PROJECT_ROOT / "KohakuMossTrainer" / "runs" / "moss" / lora_name / "metrics.jsonl"
+
     def load_history_metrics(self, silent: bool = False):
         lora_name = self.app.var_lora_name.get().strip() or "my_lora"
+        slug = re.sub(r"[^a-zA-Z0-9_-]", "_", lora_name).strip("_") or "my_anima_lora"
         out_root_str = self.app.var_output_dir.get().strip() if hasattr(self.app, "var_output_dir") else ""
         out_root = Path(out_root_str) if out_root_str else (PROJECT_ROOT / "output")
         candidates = [
             PROJECT_ROOT / "KohakuMossTrainer" / "runs" / "moss" / lora_name / "metrics.jsonl",
+            PROJECT_ROOT / "workspace" / "fizgig_runs" / slug / "metrics.jsonl",
             out_root / lora_name / "metrics.jsonl",
+            out_root / slug / "metrics.jsonl",
             PROJECT_ROOT / "workspace" / "kaggle_outputs" / lora_name / "metrics.jsonl",
             PROJECT_ROOT / "workspace" / "kaggle_outputs" / lora_name / "output" / lora_name / "metrics.jsonl",
             PROJECT_ROOT / "workspace" / "kaggle_outputs" / lora_name / "runs" / "moss" / lora_name / "metrics.jsonl",
@@ -485,8 +549,7 @@ class MonitorPanel:
             if not self.app.is_training:
                 return
             try:
-                lora_name = self.app.var_lora_name.get().strip() or "my_lora"
-                metrics_path = PROJECT_ROOT / "KohakuMossTrainer" / "runs" / "moss" / lora_name / "metrics.jsonl"
+                metrics_path = self._resolve_active_metrics_path()
                 if metrics_path.exists():
                     fsize = metrics_path.stat().st_size
                     if fsize < self._metrics_file_offset:
@@ -529,17 +592,25 @@ class MonitorPanel:
             except Exception:
                 pass
             self._metrics_poll_job = None
+        if self._chart_resize_job is not None:
+            try:
+                self.root.after_cancel(self._chart_resize_job)
+            except Exception:
+                pass
+            self._chart_resize_job = None
 
     def _try_parse_stdout_metrics(self, line: str):
         if "loss" not in line.lower():
             return
         m_step = re.search(r"step\s*[=:]?\s*(\d+)", line, re.IGNORECASE)
-        m_loss = re.search(r"loss\s*[=:]\s*([0-9]+\.[0-9]+(?:[eE][+-]?\d+)?)", line, re.IGNORECASE)
+        m_loss = re.search(r"(?:avr_)?loss\s*[=:]\s*([0-9]+\.[0-9]+(?:[eE][+-]?\d+)?)", line, re.IGNORECASE)
         if m_step and m_loss:
             m_lr = re.search(r"\blr\s*[=:]\s*([0-9]+\.[0-9]+(?:[eE][+-]?\d+)?)", line, re.IGNORECASE)
+            m_dt = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*s/step", line, re.IGNORECASE)
             self.record_loss_point(
                 int(m_step.group(1)),
                 float(m_loss.group(1)),
                 float(m_lr.group(1)) if m_lr else None,
+                float(m_dt.group(1)) if m_dt else None,
                 redraw=True,
             )

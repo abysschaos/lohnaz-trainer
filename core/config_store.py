@@ -11,6 +11,12 @@ from pathlib import Path
 from .presets import recommend_min_steps
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_NAME = "Lohnaz Trainer"
+APP_SLUG = "lohnaz-trainer"
+APP_EXE_NAME = "Lohnaz_Trainer.exe"
+LEGACY_APP_EXE_NAME = "MOSS_LoRA_Trainer.exe"
+DEFAULT_MODEL_FAMILY = "moss"
+DEFAULT_ENGINE_ID = "kohaku"
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 VRAM_MAX_TOKENS = {"6g": 4352, "8g": 4352, "12g": 6144, "16g": 8192, "24g": 12288}
 COMPUTE_TARGET_PROFILES = {
@@ -30,7 +36,7 @@ COMPUTE_TARGET_PROFILES = {
 }
 
 
-def load_app_version(fallback: str = "1.10.7") -> str:
+def load_app_version(fallback: str = "2.0.0") -> str:
     """读取项目根目录 VERSION 单一版本信源，缺失时安全回退。"""
     ver_file = PROJECT_ROOT / "VERSION"
     try:
@@ -57,26 +63,58 @@ def resolve_cli_python() -> str:
     return sys.executable
 
 
-def resolve_train_python(saved_train_py: str = "", saved_comfy_dir: str = "") -> str:
-    """解析独立于 GUI 的训练期 GPU Python（优先已保存配置 -> 包内 venv -> 已探测整合包 -> 当前 cli_python）。"""
-    saved = str(saved_train_py or "").strip()
-    if saved and Path(saved).is_file():
-        return str(Path(saved).resolve())
+def is_project_isolated_python(
+    py_path: str,
+    project_root: Path = PROJECT_ROOT,
+    *,
+    require_exists: bool = False,
+) -> bool:
+    """校验 Python 解释器路径是否严格位于当前项目根目录下（屏蔽外部 ComfyUI / 秋叶 / Conda 等整合包路径）。"""
+    cleaned = str(py_path or "").strip().strip('"')
+    if not cleaned:
+        return False
     try:
-        from .env_manager import select_best_train_python
+        root = Path(project_root).resolve()
+        cand = Path(cleaned).resolve()
+        cand.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    if require_exists and not cand.is_file():
+        return False
+    return True
 
-        res = select_best_train_python(
-            saved_train_py="",
-            saved_comfy_dir=saved_comfy_dir,
-            trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
-            include_drive_scan=False,
-        )
-        sel = res.get("selected") or {}
-        if sel.get("usable_for_train") and sel.get("path"):
-            return str(sel["path"])
+
+def resolve_train_python(
+    saved_train_py: str = "",
+    saved_comfy_dir: str = "",
+    *,
+    engine_id: str = DEFAULT_ENGINE_ID,
+    engine_runtimes: dict = None,
+    project_root: Path = PROJECT_ROOT,
+) -> str:
+    """仅解析当前引擎专属独立训练环境 Python（严格限定于项目根目录内；未安装时返回空串）。"""
+    proj = Path(project_root) if project_root else PROJECT_ROOT
+    eng = str(engine_id or DEFAULT_ENGINE_ID).strip().lower() or DEFAULT_ENGINE_ID
+    saved = str(saved_train_py or "").strip()
+    if not saved and isinstance(engine_runtimes, dict):
+        slot = engine_runtimes.get(eng)
+        if isinstance(slot, dict):
+            saved = str(slot.get("train_python", "") or "").strip()
+    if saved and is_project_isolated_python(saved, proj, require_exists=True):
+        return str(Path(saved.strip().strip('"')).resolve())
+    try:
+        from .env_manager import get_engine_venv_dir
+
+        eng_py = get_engine_venv_dir(eng, proj) / "Scripts" / "python.exe"
+        if is_project_isolated_python(str(eng_py), proj, require_exists=True):
+            return str(eng_py.resolve())
+        if eng == "kohaku":
+            iso_py = proj / "runtime" / "engines" / "kohaku" / "venv" / "Scripts" / "python.exe"
+            if is_project_isolated_python(str(iso_py), proj, require_exists=True):
+                return str(iso_py.resolve())
     except Exception:
         pass
-    return resolve_cli_python()
+    return ""
 
 
 def probe_gpu_quick() -> tuple:
@@ -165,6 +203,64 @@ def save_local_config(config_file: Path, cfg: dict) -> None:
         config_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
+
+
+def normalize_local_config(raw_cfg: dict, *, project_root: Path = PROJECT_ROOT) -> dict:
+    """
+    无损规范化 local_config.json（保留旧版平铺字段镜像的同时补全二维多引擎字段，
+    并自动清理任何指向项目目录之外的旧版外部整合包 train_python 路径）：
+    - active_model_family / active_engine
+    - engine_runtimes: {"kohaku": {...}, "fizgig": {...}}
+    - engine_models: {"moss": {...}, "anima": {...}, "krea2": {...}, "qwen21": {...}}
+    """
+    proj = Path(project_root) if project_root else PROJECT_ROOT
+    cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+    fam = str(cfg.get("active_model_family") or DEFAULT_MODEL_FAMILY).strip().lower()
+    if fam not in ("moss", "anima", "krea2", "qwen21"):
+        fam = DEFAULT_MODEL_FAMILY
+    eng = str(cfg.get("active_engine") or DEFAULT_ENGINE_ID).strip().lower()
+    if eng not in ("kohaku", "fizgig"):
+        eng = DEFAULT_ENGINE_ID
+    cfg["active_model_family"] = fam
+    cfg["active_engine"] = eng
+
+    runtimes_in = cfg.get("engine_runtimes")
+    runtimes = dict(runtimes_in) if isinstance(runtimes_in, dict) else {}
+    for eid in ("kohaku", "fizgig"):
+        slot = runtimes.get(eid)
+        runtimes[eid] = dict(slot) if isinstance(slot, dict) else {}
+        tp = str(runtimes[eid].get("train_python", "") or "").strip()
+        if tp and not is_project_isolated_python(tp, proj):
+            tp = ""
+        runtimes[eid]["train_python"] = tp
+        runtimes[eid].setdefault("bootstrap_mode", "")
+
+    legacy_py = str(cfg.get("train_python", "") or "").strip()
+    if legacy_py and not is_project_isolated_python(legacy_py, proj):
+        cfg["train_python"] = ""
+        legacy_py = ""
+    if legacy_py and not str(runtimes["kohaku"].get("train_python", "") or "").strip():
+        runtimes["kohaku"]["train_python"] = legacy_py
+    cfg["engine_runtimes"] = runtimes
+
+    models_in = cfg.get("engine_models")
+    engine_models = dict(models_in) if isinstance(models_in, dict) else {}
+    for mfam in ("moss", "anima", "krea2", "qwen21"):
+        mslot = engine_models.get(mfam)
+        engine_models[mfam] = dict(mslot) if isinstance(mslot, dict) else {}
+
+    moss_slot = engine_models["moss"]
+    for key in ("transformer_path", "text_encoder_path", "vae_path"):
+        top_val = str(cfg.get(key, "") or "").strip()
+        if top_val and not str(moss_slot.get(key, "") or "").strip():
+            moss_slot[key] = top_val
+        elif str(moss_slot.get(key, "") or "").strip() and not top_val and fam == "moss":
+            cfg[key] = str(moss_slot[key]).strip()
+    cfg["engine_models"] = engine_models
+    raw_theme = str(cfg.get("ui_theme", "dark") or "dark").strip().lower()
+    cfg["ui_theme"] = "light" if raw_theme in ("light", "white", "latte") else "dark"
+    return cfg
 
 
 def open_in_explorer(target_path: str, is_file_hint: bool = False) -> None:

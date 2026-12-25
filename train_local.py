@@ -50,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.7"
+    return "2.0.0"
 
 
 APP_VERSION = _load_app_version()
@@ -608,6 +608,61 @@ def apply_compatibility_patches(trainer_dir: Path):
                     print(" [OK] Registered 'slide' sampler in diffusion/timestep/__init__.py.")
         except Exception as e:
             print(f" Warning patching diffusion/timestep/__init__.py: {e}")
+
+    patch_kohakumoss_toolchain_encoding(trainer_dir)
+
+
+def patch_kohakumoss_toolchain_encoding(trainer_dir: Path) -> bool:
+    """
+    Patch #9: 修复中文 Windows 下 kohakumoss_kernels/hardware/toolchain.py 调用
+    cmd.exe / vswhere 时未指定 encoding='utf-8', errors='replace' 导致的 _readerthread
+    UnicodeDecodeError 崩溃（保持幂等，通过 AST/compile 语法校验后落盘）。
+    """
+    tc_file = Path(trainer_dir) / "src" / "kohakumoss_kernels" / "hardware" / "toolchain.py"
+    if not tc_file.is_file():
+        return False
+    try:
+        content = tc_file.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return False
+    if "MOSS_PIPELINE_PATCH_TOOLCHAIN_UTF8" in content:
+        return False
+
+    patched = content
+    old_vswhere = (
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        "        check=False,\n"
+        "    ).stdout"
+    )
+    new_vswhere = (
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        '        encoding="utf-8",\n'
+        '        errors="replace",\n'
+        "        check=False,\n"
+        '    ).stdout or ""'
+    )
+    if old_vswhere in patched:
+        patched = patched.replace(old_vswhere, new_vswhere)
+
+    old_vcvars_cmd = 'f\'cmd /d /s /c ""{script}" >nul 2>&1 && set"\','
+    new_vcvars_cmd = 'f\'cmd /d /s /c "chcp 65001 >nul && "{script}" >nul 2>&1 && set"\',  # [MOSS_PIPELINE_PATCH_TOOLCHAIN_UTF8]'
+    if old_vcvars_cmd in patched:
+        patched = patched.replace(old_vcvars_cmd, new_vcvars_cmd, 1)
+
+    if patched == content:
+        return False
+    if "MOSS_PIPELINE_PATCH_TOOLCHAIN_UTF8" not in patched:
+        patched = patched + "\n# [MOSS_PIPELINE_PATCH_TOOLCHAIN_UTF8]\n"
+    try:
+        compile(patched, str(tc_file), "exec")
+        tc_file.write_text(patched, encoding="utf-8")
+        print(" [OK] Patched kohakumoss_kernels toolchain.py subprocess UTF-8 encoding.")
+        return True
+    except Exception as e:
+        print(f" Warning patching hardware/toolchain.py: {e}")
+        return False
 
 
 def inspect_safetensors_lora(sf_path: Path) -> dict:

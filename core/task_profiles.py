@@ -13,8 +13,17 @@ from .config_store import PROJECT_ROOT
 from .kaggle_bridge import sanitize_external_dataset_url, sanitize_kaggle_slug
 from .presets import ADVANCED_DEFAULTS, get_preset_by_id, resolve_preset_for_target
 
-PROFILE_SCHEMA_VERSION = 1
+PROFILE_SCHEMA_VERSION = 2
 DEFAULT_PROFILES_DIR = PROJECT_ROOT / "task_profiles"
+
+VALID_MODEL_FAMILIES = frozenset({"moss", "anima", "krea2", "qwen21"})
+VALID_ENGINE_IDS = frozenset({"kohaku", "fizgig"})
+FAMILY_DEFAULT_ENGINE = {
+    "moss": "kohaku",
+    "anima": "fizgig",
+    "krea2": "fizgig",
+    "qwen21": "fizgig",
+}
 
 PROFILE_CATEGORIES = [
     ("all", "全部类型"),
@@ -128,6 +137,8 @@ _BOOL_KEYS = frozenset(
 )
 
 _BASE_CONFIG_DEFAULTS = {
+    "model_family": "moss",
+    "engine": "kohaku",
     "data_dir": "",
     "multi_subset": False,
     "subsets": [],
@@ -266,10 +277,53 @@ def _normalize_subsets(raw_subsets, *, portable: bool = False) -> list:
     return out
 
 
+def _sanitize_nested_value(val, *, portable: bool = False):
+    """递归清洗嵌套字典或列表中的敏感密钥、路径与预签名 URL。"""
+    if isinstance(val, dict):
+        out = {}
+        for sub_k, sub_v in val.items():
+            if not isinstance(sub_k, str):
+                continue
+            sk = sub_k.strip()
+            skl = sk.lower()
+            if _is_sensitive_key_name(skl):
+                continue
+            if portable and sk in PORTABLE_STRIP_KEYS:
+                out[sk] = "" if not isinstance(sub_v, dict) else _sanitize_nested_value({}, portable=True)
+                continue
+            out[sk] = _sanitize_nested_value(sub_v, portable=portable)
+        return out
+    if isinstance(val, list):
+        return [_sanitize_nested_value(item, portable=portable) for item in val]
+    if isinstance(val, str):
+        s = val.strip()
+        if "x-amz-signature=" in s.lower():
+            return _scrub_portable_text(s) if portable else ""
+        if portable and (
+            _WIN_USER_PATH_RE.search(s)
+            or _WIN_ABS_PATH_RE.search(s)
+            or _POSIX_USER_PATH_RE.search(s)
+            or _CLOUD_PERSONAL_URL_RE.search(s)
+        ):
+            return _scrub_portable_text(s)
+        return s
+    return val
+
+
+def _normalize_family_and_engine(raw_family, raw_engine) -> tuple:
+    fam = str(raw_family or "moss").strip().lower()
+    if fam not in VALID_MODEL_FAMILIES:
+        fam = "moss"
+    eng = str(raw_engine or "").strip().lower()
+    if eng not in VALID_ENGINE_IDS:
+        eng = FAMILY_DEFAULT_ENGINE.get(fam, "kohaku")
+    return fam, eng
+
+
 def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
     """
-    深度清洗并补全任务配置字典（覆盖本地与云端全量字段）：
-    1. 强制剥离全部密钥与临时签名字段；
+    深度清洗并补全任务配置字典（覆盖本地与云端全量字段及二维模型/引擎路由）：
+    1. 强制剥离全部密钥与临时签名字段（含嵌套字典）；
     2. 过滤 x0.at 及含 AWS SigV4 签名的预签名外链；
     3. 补齐默认高阶参数并统一字段类型，避免类型抖动引发脏状态误报；
     4. portable=True 时额外剥离本机路径与个人云端账号。
@@ -293,12 +347,18 @@ def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
             merged[k] = bool(merged[k])
         elif k == "subsets":
             merged[k] = _normalize_subsets(merged[k], portable=portable)
+        elif isinstance(merged[k], (dict, list)):
+            merged[k] = _sanitize_nested_value(merged[k], portable=portable)
         elif merged[k] is None:
             merged[k] = ""
         elif isinstance(merged[k], (int, float)) and not isinstance(merged[k], bool):
             merged[k] = str(merged[k])
         elif isinstance(merged[k], str):
             merged[k] = merged[k].strip()
+
+    fam, eng = _normalize_family_and_engine(merged.get("model_family"), merged.get("engine"))
+    merged["model_family"] = fam
+    merged["engine"] = eng
 
     tc = str(merged.get("target_compute", "local") or "local").strip().lower()
     merged["target_compute"] = tc if tc in ("local", "kaggle_t4x2", "kaggle_t4x1") else "local"
@@ -439,11 +499,21 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
 
     safe_id = sanitize_profile_id(raw_id, fallback=sanitize_profile_id(raw_name, "task"))
     clean_cfg = sanitize_profile_config(raw_cfg, portable=portable)
+    top_fam = data.get("model_family") if isinstance(data.get("config"), dict) else None
+    top_eng = data.get("engine") if isinstance(data.get("config"), dict) else None
+    fam, eng = _normalize_family_and_engine(
+        top_fam if top_fam is not None else clean_cfg.get("model_family"),
+        top_eng if top_eng is not None else clean_cfg.get("engine"),
+    )
+    clean_cfg["model_family"] = fam
+    clean_cfg["engine"] = eng
     final_notes = _scrub_portable_text(notes) if portable else notes
     return {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": safe_id,
         "name": raw_name or safe_id,
+        "model_family": fam,
+        "engine": eng,
         "category": category,
         "tags": tags,
         "notes": final_notes,
@@ -455,6 +525,34 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
         "kaggle_projects": kaggle_projects,
         "config": clean_cfg,
     }
+
+
+def _audit_nested_value(prefix: str, val, findings: list) -> None:
+    """递归扫描嵌套字典或列表中的敏感密钥、应剥离字段、本机路径与个人云端直链。"""
+    if isinstance(val, dict):
+        for sub_k, sub_v in val.items():
+            sk = str(sub_k or "").strip()
+            skl = sk.lower()
+            path_label = f"{prefix}.{sk}" if prefix else sk
+            if _is_sensitive_key_name(skl):
+                findings.append(f"配置包含敏感密钥字段: {path_label}")
+            if sk in PORTABLE_STRIP_KEYS and isinstance(sub_v, str) and sub_v.strip() != "":
+                findings.append(f"配置包含应剥离的个人/环境字段 {path_label}")
+            _audit_nested_value(path_label, sub_v, findings)
+    elif isinstance(val, list):
+        for idx, item in enumerate(val, start=1):
+            _audit_nested_value(f"{prefix}[{idx}]", item, findings)
+    elif isinstance(val, str) and val.strip():
+        vs = val.strip()
+        if "x-amz-signature=" in vs.lower():
+            findings.append(f"配置字段 {prefix} 包含预签名 URL")
+        elif (
+            _WIN_USER_PATH_RE.search(vs)
+            or _WIN_ABS_PATH_RE.search(vs)
+            or _POSIX_USER_PATH_RE.search(vs)
+            or _CLOUD_PERSONAL_URL_RE.search(vs)
+        ):
+            findings.append(f"配置字段 {prefix} 仍包含本机路径或个人云端直链")
 
 
 def audit_profile_privacy(profile: dict) -> list:
@@ -486,6 +584,10 @@ def audit_profile_privacy(profile: dict) -> list:
             for idx, item in enumerate(v, start=1):
                 if isinstance(item, dict) and str(item.get("path", "") or "").strip():
                     findings.append(f"子集 #{idx} 仍保留本机路径 path")
+                elif isinstance(item, dict):
+                    _audit_nested_value(f"subsets[{idx}]", {sk: sv for sk, sv in item.items() if sk != "path"}, findings)
+        elif isinstance(v, (dict, list)):
+            _audit_nested_value(str(k), v, findings)
         elif isinstance(v, str) and v.strip():
             vs = v.strip()
             if "x-amz-signature=" in vs.lower():
@@ -523,9 +625,11 @@ def list_task_profiles(
     query: str = "",
     compute_filter: str = "all",
     category_filter: str = "all",
+    model_family_filter: str = "all",
+    engine_filter: str = "all",
     warnings: Optional[list] = None,
 ) -> list:
-    """列出任务档案（支持关键字、算力目标、分类筛选；置顶优先、按更新时间倒序；损坏文件跳过并记录告警）。"""
+    """列出任务档案（支持关键字、算力目标、分类、模型家族与引擎筛选；置顶优先、按更新时间倒序；损坏文件跳过并记录告警）。"""
     base = _resolve_dir(profiles_dir)
     if not base.is_dir():
         return []
@@ -533,6 +637,8 @@ def list_task_profiles(
     q = str(query or "").strip().lower()
     cf = str(compute_filter or "all").strip().lower()
     catf = str(category_filter or "all").strip().lower()
+    mfam_f = str(model_family_filter or "all").strip().lower()
+    eng_f = str(engine_filter or "all").strip().lower()
 
     items = []
     for fp in sorted(base.iterdir()):
@@ -551,6 +657,10 @@ def list_task_profiles(
         if cf != "all" and cfg.get("target_compute", "local") != cf:
             continue
         if catf != "all" and rec.get("category", "custom") != catf:
+            continue
+        if mfam_f != "all" and rec.get("model_family", cfg.get("model_family", "moss")) != mfam_f:
+            continue
+        if eng_f != "all" and rec.get("engine", cfg.get("engine", "kohaku")) != eng_f:
             continue
         if q:
             haystack = " ".join(
@@ -627,10 +737,13 @@ def save_task_profile(
         cat = "custom"
 
     raw_kprojs = kaggle_projects if kaggle_projects is not None else (existing or {}).get("kaggle_projects", [])
+    clean_cfg = sanitize_profile_config(config)
     record = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": target_id,
         "name": clean_name,
+        "model_family": clean_cfg["model_family"],
+        "engine": clean_cfg["engine"],
         "category": cat,
         "tags": _normalize_tags(tags if tags is not None else (existing or {}).get("tags", [])),
         "notes": str(notes if notes is not None else (existing or {}).get("notes", "")).strip(),
@@ -640,7 +753,7 @@ def save_task_profile(
         "updated_at": now,
         "last_loaded_at": (existing or {}).get("last_loaded_at") or "",
         "kaggle_projects": _normalize_kaggle_projects(raw_kprojs),
-        "config": sanitize_profile_config(config),
+        "config": clean_cfg,
     }
     _atomic_write_json(fp, record)
     return record
@@ -690,10 +803,13 @@ def rename_task_profile(
     if cat not in VALID_PROFILE_CATEGORIES:
         cat = "custom"
 
+    clean_cfg = sanitize_profile_config(cfg)
     new_rec = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": new_id,
         "name": clean_name,
+        "model_family": clean_cfg["model_family"],
+        "engine": clean_cfg["engine"],
         "category": cat,
         "tags": _normalize_tags(tags if tags is not None else old_rec.get("tags", [])),
         "notes": str(notes if notes is not None else old_rec.get("notes", "")).strip(),
@@ -703,7 +819,7 @@ def rename_task_profile(
         "updated_at": _utc_now_iso(),
         "last_loaded_at": old_rec.get("last_loaded_at", ""),
         "kaggle_projects": _normalize_kaggle_projects(old_rec.get("kaggle_projects", [])),
-        "config": sanitize_profile_config(cfg),
+        "config": clean_cfg,
     }
 
     new_fp = _resolve_profile_path(base, new_id)
@@ -928,6 +1044,31 @@ def compute_profile_diff(saved_config: dict, current_config: dict) -> list:
     return diffs
 
 
+def validate_profile_engine_binding(
+    profile_record: dict,
+    active_family: str,
+    active_engine: str,
+) -> tuple:
+    """
+    校验任务档案与当前控制台 (model_family, engine_id) 是否绑定一致。
+    返回 (is_match: bool, mismatch_reason: str)。
+    """
+    rec = dict(profile_record or {})
+    cfg = rec.get("config") or {}
+    rec_fam, rec_eng = _normalize_family_and_engine(
+        rec.get("model_family") or cfg.get("model_family") or "moss",
+        rec.get("engine") or cfg.get("engine") or "kohaku",
+    )
+    act_fam, act_eng = _normalize_family_and_engine(active_family, active_engine)
+    if (rec_fam, rec_eng) == (act_fam, act_eng):
+        return True, ""
+    name = rec.get("name") or rec.get("id") or "目标任务档案"
+    return False, (
+        f"任务档案「{name}」绑定于 [{rec_fam} / {rec_eng}]，"
+        f"与当前控制台 [{act_fam} / {act_eng}] 不一致。"
+    )
+
+
 def build_config_from_preset(
     preset_id: str,
     target_compute: str = "local",
@@ -935,10 +1076,15 @@ def build_config_from_preset(
     *,
     lora_name: str = "",
     trigger_word: str = "",
+    model_family: str = "moss",
+    engine: str = "kohaku",
 ) -> dict:
-    """基于 9 套黄金预设与目标算力档案生成初始化配置字典（保留机器环境路径）。"""
+    """基于黄金预设、目标算力与模型/引擎路由生成初始化配置字典（优先通过对应 Adapter 解析预设）。"""
     cfg = sanitize_profile_config(base_config or {})
-    preset = get_preset_by_id(preset_id)
+    fam, eng = _normalize_family_and_engine(model_family, engine)
+    cfg["model_family"] = fam
+    cfg["engine"] = eng
+
     tc = str(target_compute or "local").strip().lower()
     if tc not in ("local", "kaggle_t4x2", "kaggle_t4x1"):
         tc = "local"
@@ -951,11 +1097,29 @@ def build_config_from_preset(
     for k, v in ADVANCED_DEFAULTS.items():
         cfg[k] = v
 
-    if preset:
-        cfg["multi_subset"] = bool(preset.get("multi_subset", False))
-        resolved_vals, _ = resolve_preset_for_target(preset_id, tc)
-        for k, v in resolved_vals.items():
+    adapter_preset = None
+    adapter_vals = None
+    try:
+        from .engines import get_adapter
+
+        ad = get_adapter(fam, eng)
+        adapter_preset = ad.get_preset_by_id(preset_id)
+        if adapter_preset:
+            adapter_vals, _ = ad.resolve_preset_for_target(preset_id, tc)
+    except Exception:
+        adapter_preset = None
+
+    if adapter_preset and adapter_vals is not None:
+        cfg["multi_subset"] = bool(adapter_preset.get("multi_subset", False))
+        for k, v in adapter_vals.items():
             cfg[k] = v
+    else:
+        preset = get_preset_by_id(preset_id)
+        if preset:
+            cfg["multi_subset"] = bool(preset.get("multi_subset", False))
+            resolved_vals, _ = resolve_preset_for_target(preset_id, tc)
+            for k, v in resolved_vals.items():
+                cfg[k] = v
 
     if str(lora_name or "").strip():
         cfg["lora_name"] = str(lora_name).strip()
@@ -1025,8 +1189,10 @@ def format_profile_summary(profile: dict) -> dict:
     else:
         cloud_extra = f"Kaggle Dataset Slug：{cfg.get('kaggle_dataset_slug') or '(自动)'}"
 
+    mfam = rec.get("model_family", cfg.get("model_family", "moss"))
+    eng = rec.get("engine", cfg.get("engine", "kohaku"))
     detail_lines = [
-        f"【档案元信息】名称：{rec['name']}  |  ID：{rec['id']}  |  分类：{cat_label}  |  标签：{tags_txt}",
+        f"【档案元信息】名称：{rec['name']}  |  ID：{rec['id']}  |  模型/引擎：{mfam} / {eng}  |  分类：{cat_label}  |  标签：{tags_txt}",
         f"  更新时间：{updated_short}  |  置顶：{'⭐ 是' if rec.get('pinned') else '否'}  |  预设源：{rec.get('preset_id') or '手动/导入'}",
         f"  备注：{rec.get('notes') or '(无备注)'}",
         "",
@@ -1066,6 +1232,8 @@ def format_profile_summary(profile: dict) -> dict:
 
     return {
         "pinned_icon": "⭐" if rec.get("pinned") else "",
+        "model_family": mfam,
+        "engine": eng,
         "compute_label": compute_label,
         "algo_spec": algo_spec,
         "steps_lr": steps_lr,

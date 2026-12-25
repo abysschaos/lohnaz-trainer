@@ -1,13 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    一键透明编译 Windows 原生零黑框启动器 MOSS_LoRA_Trainer.exe（无需任何第三方编译器或 PyInstaller）。
+    一键透明编译 Windows 原生零黑框启动器 Lohnaz_Trainer.exe（并同步生成兼容副本 MOSS_LoRA_Trainer.exe）。
 .DESCRIPTION
     使用 Windows 系统原生自带的 .NET Framework 4.x 编译器 (csc.exe)，
     将明文源码 launcher/MossTrainerLauncher.cs 编译为约 80KB 的原生 GUI 可执行程序（内含 16px~256px 多分辨率高清图标）。
 .PARAMETER CreateDesktopShortcut
-    若指定此开关，编译完成后自动在桌面创建指向 MOSS_LoRA_Trainer.exe 的快捷方式。
+    若指定此开关，编译完成后自动在桌面创建指向 Lohnaz_Trainer.exe 的快捷方式。
 .PARAMETER EmitChecksum
-    若指定此开关，编译完成后在项目根目录生成标准 SHA256SUMS.txt 校验文件。
+    若指定此开关，编译完成后在项目根目录生成标准 SHA256SUMS.txt 校验文件（含双 EXE 哈希）。
 #>
 param(
     [switch]$CreateDesktopShortcut,
@@ -19,11 +19,12 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $SourceFile  = Join-Path $ProjectRoot "launcher\MossTrainerLauncher.cs"
 $IconFile    = Join-Path $ProjectRoot "assets\moss_trainer.ico"
 $VersionFile = Join-Path $ProjectRoot "VERSION"
-$OutputExe   = Join-Path $ProjectRoot "MOSS_LoRA_Trainer.exe"
+$OutputExe   = Join-Path $ProjectRoot "Lohnaz_Trainer.exe"
+$LegacyExe   = Join-Path $ProjectRoot "MOSS_LoRA_Trainer.exe"
 $ChecksumFile = Join-Path $ProjectRoot "SHA256SUMS.txt"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  OpenMOSS MOSS-Image 原生 Windows 启动器一键编译工具" -ForegroundColor Cyan
+Write-Host "  Lohnaz Trainer 原生 Windows 启动器一键编译工具" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 if (-not (Test-Path $SourceFile)) {
@@ -93,16 +94,19 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutputExe)) {
     exit 1
 }
 
+Copy-Item -Path $OutputExe -Destination $LegacyExe -Force
 $FileInfo = Get-Item $OutputExe
 $SizeKB = [math]::Round($FileInfo.Length / 1024, 1)
 $Sha256 = (Get-FileHash -Path $OutputExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$ShaLegacy = (Get-FileHash -Path $LegacyExe -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host ""
 Write-Host "[成功] 已生成原生启动器: $OutputExe ($SizeKB KB)" -ForegroundColor Green
+Write-Host "       同步兼容副本: $LegacyExe" -ForegroundColor DarkCyan
 Write-Host "       SHA-256: $Sha256" -ForegroundColor DarkGray
-Write-Host "       现在您可以直接双击 MOSS_LoRA_Trainer.exe 无黑框启动，或右键固定到任务栏。" -ForegroundColor Gray
+Write-Host "       现在您可以直接双击 Lohnaz_Trainer.exe 无黑框启动，或右键固定到任务栏。" -ForegroundColor Gray
 
 if ($EmitChecksum) {
-    $ChecksumLine = "$Sha256  MOSS_LoRA_Trainer.exe`n"
+    $ChecksumLine = "$Sha256  Lohnaz_Trainer.exe`n$ShaLegacy  MOSS_LoRA_Trainer.exe`n"
     [System.IO.File]::WriteAllText($ChecksumFile, $ChecksumLine, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "[校验] 已生成标准校验和文件: $ChecksumFile" -ForegroundColor Green
 }
@@ -110,7 +114,7 @@ if ($EmitChecksum) {
 if ($CreateDesktopShortcut) {
     try {
         $DesktopDir = [Environment]::GetFolderPath("Desktop")
-        $ShortcutPath = Join-Path $DesktopDir "MOSS LoRA 训练器.lnk"
+        $ShortcutPath = Join-Path $DesktopDir "Lohnaz Trainer.lnk"
         $WshShell = New-Object -ComObject WScript.Shell
         $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
         $Shortcut.TargetPath = $OutputExe
@@ -118,7 +122,7 @@ if ($CreateDesktopShortcut) {
         if (Test-Path $IconFile) {
             $Shortcut.IconLocation = "$IconFile,0"
         }
-        $Shortcut.Description = "OpenMOSS MOSS-Image 本地 LoRA 训练引擎控制台"
+        $Shortcut.Description = "Lohnaz Trainer 多引擎 LoRA 训练控制台"
         $Shortcut.Save()
         Write-Host "[附加] 已创建桌面快捷方式: $ShortcutPath" -ForegroundColor Green
     } catch {

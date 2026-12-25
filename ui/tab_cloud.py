@@ -81,7 +81,7 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     auth_btns = tk.Frame(auth_card, bg=c["bg_dark"])
     auth_btns.pack(fill=tk.X)
     for text, bg, fg, cmd in (
-        ("📥 导入 kaggle.json", c["accent_blue"], "#11111b", app.import_kaggle_json_dialog),
+        ("📥 导入 kaggle.json", c["accent_blue"], c["on_accent"], app.import_kaggle_json_dialog),
         ("💾 保存凭证", c["input_bg"], c["accent_green"], app.save_kaggle_credentials_ui),
         ("🔍 检测连通性", c["input_bg"], c["accent_yellow"], app.test_kaggle_connection_ui),
         ("🌐 获取 Token", c["input_bg"], c["text_main"], lambda: webbrowser.open("https://www.kaggle.com/settings")),
@@ -584,10 +584,10 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     app.btn_cloud_interactive = FlatButton(
         pipe_card,
         text="⚡ 免排队：推送为交互式 Notebook 并打开网页直接跑 (绕过后台排队)",
-        bg="#1e3a5f",
+        bg=c["action_navy_bg"],
         fg=c["accent_blue"],
-        hover_bg="#264b78",
-        pressed_bg="#162c47",
+        hover_bg=c["action_navy_hover"],
+        pressed_bg=c["action_navy_pressed"],
         font=(c["font_family"], 8, "bold"),
         pady=6,
         command=app.cloud_push_interactive_notebook,
@@ -640,7 +640,7 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
 
     for idx_step, (text, bg, fg, cmd) in enumerate((
         ("2️⃣ 仅推送参数开炼", c["input_bg"], c["accent_yellow"], app.cloud_push_kernel_only),
-        ("3️⃣ 一键拉回成品权重", c["accent_purple"], "#11111b", app.cloud_pull_outputs),
+        ("3️⃣ 一键拉回成品权重", c["accent_purple"], c["on_accent"], app.cloud_pull_outputs),
     )):
         btn = FlatButton(
             step_row,
@@ -660,10 +660,10 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     app.btn_cloud_stop_upload = FlatButton(
         pipe_card,
         text="🛑 强制中止当前上传 / 拉回权重 / 云端任务",
-        bg="#5c202a",
+        bg=c["danger_bg"],
         fg=c["accent_red"],
-        hover_bg="#7a2936",
-        pressed_bg="#3d141b",
+        hover_bg=c["danger_hover"],
+        pressed_bg=c["danger_pressed"],
         font=(c["font_family"], 8, "bold"),
         pady=5,
         command=app.cloud_stop_active_upload,
@@ -794,7 +794,7 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     btn_del = FlatButton(
         poll_row2,
         text="🗑️ 强删云端任务",
-        bg="#5a232e",
+        bg=c["danger_bg"],
         fg=c["accent_red"],
         font=(c["font_family"], 8, "bold"),
         padx=8,

@@ -9,10 +9,10 @@ import queue
 import re
 import secrets
 import shutil
-import stat
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import traceback
 import urllib.request
@@ -23,6 +23,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from core import (
     ADVANCED_DEFAULTS,
+    APP_NAME,
+    DEFAULT_ENGINE_ID,
+    DEFAULT_MODEL_FAMILY,
     MACHINE_ENV_KEYS,
     MODEL_CATALOG,
     NO_WINDOW,
@@ -33,6 +36,7 @@ from core import (
     audit_profile_privacy,
     bootstrap_local_runtime,
     build_config_from_preset,
+    build_engine_train_command,
     build_runtime_pythonpath,
     build_train_command,
     check_app_update,
@@ -47,11 +51,15 @@ from core import (
     delete_task_profile,
     derive_interactive_kernel_slug,
     detect_local_gpus,
+    detect_missing_engine_runtime,
+    detect_missing_system_toolchains,
     diagnose_kaggle_queue_blockers,
     discover_default_comfy_models,
     download_and_verify_release_zip,
     download_missing_models,
     duplicate_task_profile,
+    export_diagnostic_bundle,
+    export_doctor_report,
     export_manual_upload_bundle,
     export_task_profile_to_file,
     extract_kaggle_outputs_from_dir,
@@ -59,23 +67,39 @@ from core import (
     fetch_kaggle_kernel_status,
     find_kaggle_cli,
     force_kill_process_tree,
+    format_bytes_human,
     format_profile_summary,
     generate_apply_update_script,
+    get_adapter,
     get_hf_token_path,
+    get_local_fizgig_version,
+    get_logs_dir,
+    get_model_resume_status,
     get_preset_by_id,
     get_safe_ascii_cache_env,
     import_kaggle_json,
     import_task_profile_from_file,
+    init_app_logging,
+    install_global_exception_hooks,
     install_hf_hub_package,
     install_kaggle_cli,
+    is_fizgig_ready,
+    is_project_isolated_python,
     is_trainer_ready,
+    launch_elevated_toolchain_installer,
+    list_engines_for_family,
+    list_model_families,
     list_task_profiles,
     load_app_version,
     load_local_config,
     load_task_profile,
+    log_app_event,
     normalize_hf_dataset_repo,
+    normalize_local_config,
     open_in_explorer,
     probe_gpu_quick,
+    probe_host_system_toolchains,
+    probe_models_for_family,
     probe_python_runtime,
     pull_and_extract_kaggle_outputs,
     push_kaggle_kernel,
@@ -83,6 +107,7 @@ from core import (
     read_kaggle_credentials,
     read_r2_credentials,
     recommend_save_every_and_ema,
+    record_crash_report,
     record_profile_kaggle_project,
     remove_profile_kaggle_project,
     rename_task_profile,
@@ -93,9 +118,12 @@ from core import (
     resolve_max_tokens_budget,
     resolve_preset_for_target,
     resolve_train_python,
+    run_engine_doctor,
     run_kohakumoss_doctor,
+    sanitize_config_for_support,
     sanitize_external_dataset_url,
     sanitize_kaggle_slug,
+    sanitize_log_text,
     sanitize_profile_config,
     sanitize_profile_id,
     save_hf_token,
@@ -115,17 +143,38 @@ from core import (
     upload_dataset_to_hf_repo,
     upload_external_dataset,
     upload_kaggle_dataset,
+    validate_engine_params,
     validate_training_params,
 )
+from .controllers import EngineController, ProfileController, UpdateController
 from .monitor_panel import MonitorPanel
 from .tab_cloud import build_cloud_tab
 from .tab_dataset import build_dataset_tab
 from .tab_help import build_help_tab
-from .tab_models import build_models_tab
+from .tab_models import build_models_tab, rebuild_model_slots_ui
 from .tab_profiles import build_profiles_tab
-from .tab_train import build_train_tab
-from .theme import PALETTE, apply_dark_theme, apply_windows_dark_titlebar
-from .widgets import FlatButton, HoverTooltip, SegmentedSelector, ToggleButton, show_text_viewer_dialog
+from .tab_train import build_train_tab, rebuild_preset_buttons
+from .theme import (
+    PALETTE,
+    apply_dark_theme,
+    apply_theme,
+    apply_windows_dark_titlebar,
+    apply_windows_titlebar_theme,
+    build_color_remap,
+    normalize_theme_mode,
+    resolve_preset_button_bg,
+    retheme_widget_tree,
+)
+from .widgets import (
+    FlatButton,
+    HoverTooltip,
+    SegmentedSelector,
+    ToggleButton,
+    create_busy_progress_dialog,
+    create_download_progress_dialog,
+    show_error_report_dialog,
+    show_text_viewer_dialog,
+)
 
 APP_VERSION = load_app_version()
 
@@ -145,11 +194,11 @@ def _configure_windows_shell_ui():
 
 
 class ModernLocalTrainerGUI:
-    """OpenMOSS MOSS-Image 5-Tab 分区式本地图形化 LoRA 训练控制台。"""
+    """Lohnaz Trainer 多引擎 6-Tab 分区式本地与云端 LoRA 训练控制台。"""
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(f"OpenMOSS MOSS-Image LoRA 本地图形化训练控制台 v{APP_VERSION}")
+        self.root.title(f"{APP_NAME} 多引擎 LoRA 训练控制台 v{APP_VERSION}")
         self.root.geometry("1420x900")
         self.root.minsize(1220, 760)
 
@@ -160,22 +209,23 @@ class ModernLocalTrainerGUI:
             except Exception:
                 pass
 
-        c = PALETTE
-        self.bg_dark = c["bg_dark"]
-        self.card_bg = c["card_bg"]
-        self.input_bg = c["input_bg"]
-        self.accent_blue = c["accent_blue"]
-        self.accent_green = c["accent_green"]
-        self.accent_red = c["accent_red"]
-        self.accent_yellow = c["accent_yellow"]
-        self.accent_purple = c["accent_purple"]
-        self.accent_peach = c["accent_peach"]
-        self.text_main = c["text_main"]
-        self.text_sub = c["text_sub"]
-        self.font_family = c["font_family"]
-
-        apply_dark_theme(self.root)
+        self.config_file = PROJECT_ROOT / "local_config.json"
+        saved_cfg = normalize_local_config(load_local_config(self.config_file))
+        self.ui_theme = normalize_theme_mode(saved_cfg.get("ui_theme", "dark"))
+        self.var_ui_theme = tk.StringVar(value=self.ui_theme)
+        apply_theme(self.root, self.ui_theme)
+        self._sync_palette_attrs()
+        init_app_logging(PROJECT_ROOT)
+        log_app_event("INFO", f"{APP_NAME} 启动 (版本 {APP_VERSION}, 解释器: {sys.executable})")
         self.root.report_callback_exception = self._handle_tk_callback_exception
+        self._last_doctor_result = {}
+        install_global_exception_hooks(
+            context_provider=lambda: self._collect_support_context(),
+            on_error_ui=lambda summary, tb_txt, cpath: self._enqueue_ui(
+                lambda s=summary, t=tb_txt, cp=cpath: self._show_uncaught_error_ui(s, t, cp)
+            ),
+            project_root=PROJECT_ROOT,
+        )
 
         self.is_training = False
         self.process = None
@@ -192,10 +242,12 @@ class ModernLocalTrainerGUI:
         self._cloud_cancel_watchdog = None
         self._cloud_task_kind = ""
         self._cloud_poll_job = None
+        self._diag_busy = False
         self._kaggle_cli_info = None
         self._ui_queue = queue.SimpleQueue()
         self._ui_queue_job = None
         self._dirty_check_job = None
+        self._managed_after_jobs = set()
         self._suppress_var_traces = False
         self.preset_buttons = {}
         self._preset_base_styles = {}
@@ -209,10 +261,44 @@ class ModernLocalTrainerGUI:
         self._profile_quick_choices = {}
         self.tab_index_map = {}
         self.tab_scroll_map = {}
-
-        self.config_file = PROJECT_ROOT / "local_config.json"
-        saved_cfg = load_local_config(self.config_file)
         self.active_profile_id = str(saved_cfg.get("active_profile_id", "") or "").strip()
+        self._engine_runtimes = saved_cfg.get("engine_runtimes") or {}
+        self._engine_models = saved_cfg.get("engine_models") or {}
+        self.extra_model_slot_vars = {}
+
+        self.engine_ctrl = EngineController(self)
+        self.update_ctrl = UpdateController(self)
+        self.profile_ctrl = ProfileController(self)
+
+        self.active_adapter = self.engine_ctrl.resolve_active_adapter(
+            saved_cfg.get("active_model_family", DEFAULT_MODEL_FAMILY),
+            saved_cfg.get("active_engine", DEFAULT_ENGINE_ID),
+        )
+        self.var_model_family = tk.StringVar(value=self.active_adapter.model_family)
+        self.var_engine_id = tk.StringVar(value=self.active_adapter.engine_id)
+        self.var_header_family_sel = tk.StringVar(
+            value=self.engine_ctrl.format_family_value(self.active_adapter.model_family)
+        )
+        self.var_header_engine_sel = tk.StringVar(
+            value=self.engine_ctrl.format_engine_value(self.active_adapter.model_family, self.active_adapter.engine_id)
+        )
+        self.var_header_active_route = tk.StringVar(
+            value=f"🎯 {self.active_adapter.display_name} [{self.active_adapter.engine_id}] · 切换"
+        )
+        self.var_guide_route_summary = tk.StringVar(value="")
+        self.var_guide_step_dataset = tk.StringVar(value="⏳ 正在统计图集目录...")
+        self.var_guide_step_models = tk.StringVar(value="⏳ 正在检测底层大模型...")
+        self.var_guide_step_engine = tk.StringVar(value="⏳ 正在检测训练引擎与环境...")
+        self.var_guide_step_launch = tk.StringVar(value="⏳ 等待就绪...")
+        self.var_guide_quick_preset = tk.StringVar(value="")
+        self.guide_ecosystem_buttons = {}
+        self._guide_preset_id_map = {}
+        self.var_preset_section_title = tk.StringVar(
+            value=f"💡 一键载入黄金调参场景模板 ({len(self.active_adapter.get_presets())} 套预设即点即用 · 悬浮参数名可看中文说明)"
+        )
+        self.var_engine_card_title = tk.StringVar(
+            value=f"🧩 底层训练核心引擎 ({self.active_adapter.display_name})"
+        )
 
         # ==================== 全局状态与训练超参变量（含跨机失效路径自愈） ====================
         default_dataset_dir = str((PROJECT_ROOT / "dataset").resolve())
@@ -253,10 +339,10 @@ class ModernLocalTrainerGUI:
         self.var_trigger = tk.StringVar(value=saved_cfg.get("trigger_word", ""))
 
         saved_tr_py = str(saved_cfg.get("train_python", "") or "").strip()
-        if saved_tr_py and not os.path.isfile(saved_tr_py):
+        if saved_tr_py and not is_project_isolated_python(saved_tr_py, PROJECT_ROOT, require_exists=True):
             saved_tr_py = ""
         self.var_train_python = tk.StringVar(value=saved_tr_py)
-        self.var_train_env_stat = tk.StringVar(value="⏳ 正在检索可用训练 Python 与已有整合包环境...")
+        self.var_train_env_stat = tk.StringVar(value="⏳ 正在检测当前引擎独立虚拟环境...")
         self.var_gpu_device = tk.StringVar(value=str(saved_cfg.get("gpu_device", "auto") or "auto").strip())
         self._skipped_update_version = str(saved_cfg.get("skipped_update_version", "") or "").strip()
         self._latest_update_info = None
@@ -432,6 +518,7 @@ class ModernLocalTrainerGUI:
         self.var_profile_search = tk.StringVar(value="")
         self.var_profile_compute_filter = tk.StringVar(value="all")
         self.var_profile_cat_filter = tk.StringVar(value="全部类型")
+        self.var_profile_family_filter = tk.StringVar(value="全部模型")
         self.var_profile_count_stat = tk.StringVar(value="共 0 份档案")
         self.var_profile_detail_title = tk.StringVar(value="📄 档案详情透视")
         self.var_profile_kproj_title = tk.StringVar(value="☁️ 关联 Kaggle 训练项目页面（推送成功自动登记）")
@@ -445,7 +532,8 @@ class ModernLocalTrainerGUI:
 
         self.build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-        self.root.after(120, self._apply_initial_sash)
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        self._schedule_after(120, self._apply_initial_sash)
 
         self.check_trainer_status()
         self.update_dataset_stats()
@@ -462,8 +550,73 @@ class ModernLocalTrainerGUI:
         self._bind_dirty_check_traces()
         self._update_active_profile_bar()
         self._ui_queue_job = self.root.after(20, self._drain_ui_queue)
-        self.root.after(20, self._start_background_probes)
-        self.root.after(180, lambda: self.monitor.load_history_metrics(silent=True))
+        self._schedule_after(20, self._start_background_probes)
+        self._schedule_after(180, lambda: self.monitor.load_history_metrics(silent=True))
+
+    def _on_root_destroy(self, event=None):
+        """顶层窗口直接被 destroy() 时（如自动化测试拆卸）自动注销全部挂起定时器。"""
+        if event is None or getattr(event, "widget", None) is self.root:
+            self._closing = True
+            self._cancel_managed_after_jobs()
+
+    def _schedule_after(self, delay_ms: int, fn):
+        """统一登记并托管 Tk after 回调，关闭窗口时自动取消以消除销毁后报错。"""
+        if self._closing:
+            return None
+        holder = [None]
+
+        def _wrapped():
+            jid = holder[0]
+            if jid is not None:
+                self._managed_after_jobs.discard(jid)
+            if self._closing:
+                return
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            fn()
+
+        try:
+            jid = self.root.after(delay_ms, _wrapped)
+            holder[0] = jid
+            self._managed_after_jobs.add(jid)
+            return jid
+        except Exception:
+            return None
+
+    def _schedule_scroll_refresh(self, scroll):
+        """托管滚动区域异步刷新回调，避免窗口关闭或测试销毁后出现 invalid command name。"""
+        if scroll is None or self._closing:
+            return
+        self._schedule_after(
+            0,
+            lambda s=scroll: s.refresh_scroll_region() if (not self._closing and s.winfo_exists()) else None,
+        )
+
+    def _cancel_managed_after_jobs(self):
+        """集中取消所有受托管及周期性 Tk 定时器，防止退出或销毁测试窗口时刷 bgerror。"""
+        for attr in ("_ui_queue_job", "_dirty_check_job", "_cloud_poll_job", "_cloud_cancel_watchdog"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        for jid in list(getattr(self, "_managed_after_jobs", ())):
+            try:
+                self.root.after_cancel(jid)
+            except Exception:
+                pass
+        if hasattr(self, "_managed_after_jobs"):
+            self._managed_after_jobs.clear()
+        if hasattr(self, "monitor") and self.monitor is not None:
+            try:
+                self.monitor.stop_metrics_polling()
+            except Exception:
+                pass
 
     def _on_lora_name_changed(self):
         if self._suppress_var_traces:
@@ -519,6 +672,12 @@ class ModernLocalTrainerGUI:
                     gpu_opts = ["auto"] + [
                         f"{g['index']}: {g['name']} ({g['total_gb']}GB)" for g in gpus
                     ]
+                    nv_idxs = [str(g["index"]) for g in gpus if g.get("kind") == "nvidia" and "index" in g]
+                    if len(nv_idxs) >= 2:
+                        gpu_opts.insert(1, f"0,1: 双卡并行 (GPU 0+1)")
+                        if len(nv_idxs) > 2:
+                            all_ids = ",".join(nv_idxs)
+                            gpu_opts.insert(2, f"{all_ids}: 全多卡并行 ({len(nv_idxs)} 张)")
                     self.cb_gpu_device["values"] = gpu_opts
                 if not getattr(self, "_has_saved_resolution", False) and float(vram_gb or 8.0) <= 10.0:
                     self.var_resolution.set("896")
@@ -528,11 +687,13 @@ class ModernLocalTrainerGUI:
             self._enqueue_ui(_apply_gpu)
 
         def _env_worker():
+            adapter = self.active_adapter
             res = select_best_train_python(
                 saved_train_py=self.var_train_python.get().strip(),
                 saved_comfy_dir=self.var_comfy_dir.get().strip(),
-                trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+                trainer_dir=adapter.get_trainer_dir(PROJECT_ROOT),
                 include_drive_scan=not bool(self.var_train_python.get().strip()),
+                engine_id=adapter.engine_id,
             )
             mode = res.get("mode", "cloud_only")
             sel = res.get("selected") or {}
@@ -548,8 +709,10 @@ class ModernLocalTrainerGUI:
                     )
                 else:
                     self.var_train_env_stat.set(
-                        "⚠️ 本机已有显卡但尚未配齐训练 PyTorch 环境，请点击上方【⚡ 包内配置/补齐】或【🔍 扫描环境】。"
+                        f"⚠️ 尚未安装 {adapter.display_name} 专属独立环境，请点击【⚡ 一键安装独立环境】自动部署。"
                     )
+                if hasattr(self, "refresh_onboarding_checklist"):
+                    self.refresh_onboarding_checklist()
 
             self._enqueue_ui(_apply_env)
 
@@ -557,21 +720,95 @@ class ModernLocalTrainerGUI:
         threading.Thread(target=_env_worker, daemon=True).start()
         self.refresh_kaggle_env_status()
         self.auto_scan_models(silent=True)
-        self.root.after(2800, lambda: self.check_for_updates(silent=True))
+        self._schedule_after(2800, lambda: self.check_for_updates(silent=True))
 
     # ==================== 主界面与 6-Tab 架构搭建 ====================
+    def _sync_palette_attrs(self):
+        """从全局动态调色板同步主窗口颜色属性（支持暗色/白色实时换肤）。"""
+        c = PALETTE
+        self.bg_dark = c["bg_dark"]
+        self.card_bg = c["card_bg"]
+        self.input_bg = c["input_bg"]
+        self.accent_blue = c["accent_blue"]
+        self.accent_green = c["accent_green"]
+        self.accent_red = c["accent_red"]
+        self.accent_yellow = c["accent_yellow"]
+        self.accent_purple = c["accent_purple"]
+        self.accent_peach = c["accent_peach"]
+        self.text_main = c["text_main"]
+        self.text_sub = c["text_sub"]
+        self.on_accent = c["on_accent"]
+        self.font_family = c["font_family"]
+
+    def toggle_ui_theme(self):
+        """在暗色主题与护眼浅色主题之间一键瞬时切换并持久化保存。"""
+        target = "light" if self.ui_theme == "dark" else "dark"
+        return self.switch_ui_theme(target)
+
+    def switch_ui_theme(self, target_mode: str) -> str:
+        """原地无损切换全局 UI 配色（零销毁重建、零闪白、保留全部控件与滚动/曲线/日志状态）。"""
+        norm = normalize_theme_mode(target_mode)
+        old_mode = self.ui_theme
+        if norm == old_mode and hasattr(self, "header_frame"):
+            return self.ui_theme
+
+        self.ui_theme = norm
+        if hasattr(self, "var_ui_theme"):
+            self.var_ui_theme.set(norm)
+        apply_theme(self.root, norm)
+        self._sync_palette_attrs()
+        cmap = build_color_remap(old_mode, norm)
+        retheme_widget_tree(self.root, old_mode, norm)
+
+        if hasattr(self, "_preset_base_styles") and isinstance(self._preset_base_styles, dict):
+            self._preset_base_styles = {
+                pid: (
+                    cmap.get(str(b_bg or "").lower(), b_bg),
+                    cmap.get(str(b_fg or "").lower(), b_fg),
+                    cmap.get(str(a_bg or "").lower(), a_bg),
+                )
+                for pid, (b_bg, b_fg, a_bg) in self._preset_base_styles.items()
+            }
+        if getattr(self, "_active_preset_id", None) and self._active_preset_id in getattr(self, "preset_buttons", {}):
+            self.highlight_active_preset(self._active_preset_id)
+
+        if hasattr(self, "monitor") and self.monitor is not None:
+            self.monitor.apply_theme_colors()
+        if hasattr(self, "refresh_onboarding_checklist"):
+            self.refresh_onboarding_checklist()
+        apply_windows_titlebar_theme(self.root, norm)
+        self.save_local_config()
+        return self.ui_theme
+
     def build_ui(self):
         # 1. 顶部全局状态栏
         header_frame = tk.Frame(self.root, bg=self.card_bg, height=52)
+        self.header_frame = header_frame
         header_frame.pack(fill=tk.X, padx=10, pady=(10, 6))
 
         tk.Label(
             header_frame,
-            text=f"OpenMOSS MOSS-Image 本地 LoRA 训练控制台  v{APP_VERSION}",
+            text=f"{APP_NAME}  v{APP_VERSION}",
             bg=self.card_bg,
             fg=self.accent_blue,
             font=(self.font_family, 13, "bold"),
-        ).pack(side=tk.LEFT, padx=14, pady=10)
+        ).pack(side=tk.LEFT, padx=(14, 10), pady=10)
+
+        self.btn_header_route_badge = FlatButton(
+            header_frame,
+            textvariable=self.var_header_active_route,
+            bg=self.input_bg,
+            fg=self.accent_purple,
+            font=(self.font_family, 9, "bold"),
+            padx=10,
+            pady=4,
+            command=lambda: self.select_tab("help"),
+        )
+        self.btn_header_route_badge.pack(side=tk.LEFT, padx=(0, 8), pady=10)
+        HoverTooltip(
+            self.btn_header_route_badge,
+            "当前训练生态与模型方案，点击即可跳回 Tab 1【🏠 总工作台】切换模型方案、引擎或运行分引擎自检。",
+        )
 
         self.btn_check_update = FlatButton(
             header_frame,
@@ -584,7 +821,21 @@ class ModernLocalTrainerGUI:
             command=lambda: self.check_for_updates(silent=False),
         )
         self.btn_check_update.pack(side=tk.RIGHT, padx=(0, 12), pady=10)
-        HoverTooltip(self.btn_check_update, "一键检索主程序与 KohakuMossTrainer 引擎最新版本，并由您确认后安全热更新（保留所有配置与模型）。")
+        HoverTooltip(self.btn_check_update, "一键检索主程序与底层训练引擎最新版本，并由您确认后安全热更新（保留所有配置与模型）。")
+
+        self.theme_selector = SegmentedSelector(
+            header_frame,
+            variable=self.var_ui_theme,
+            options=[
+                ("dark", "🌙 暗色", self.accent_blue),
+                ("light", "☀️ 浅色", self.accent_blue),
+            ],
+            command=lambda: self.switch_ui_theme(self.var_ui_theme.get()),
+            padx=8,
+        )
+        self.theme_selector.pack(side=tk.RIGHT, padx=(0, 8), pady=10)
+        self.btn_theme_toggle = self.theme_selector
+        HoverTooltip(self.theme_selector, "一键瞬时切换暗色主题与护眼浅色主题（零闪屏、保留全部状态，并自动记住偏好）。")
 
         tk.Label(
             header_frame,
@@ -632,7 +883,7 @@ class ModernLocalTrainerGUI:
         for text, bg, fg, cmd in (
             ("🗂️ 管理", PALETTE["input_bg"], self.accent_purple, lambda: self.select_tab("profiles")),
             ("➕ 另存", PALETTE["input_bg"], self.accent_green, lambda: self.open_create_profile_dialog("current")),
-            ("💾 保存", self.accent_blue, "#11111b", self.save_active_profile),
+            ("💾 保存", self.accent_blue, self.on_accent, self.save_active_profile),
         ):
             FlatButton(
                 profile_bar,
@@ -650,7 +901,7 @@ class ModernLocalTrainerGUI:
             textvariable=self.var_quick_profile_select,
             values=["（未绑定任务档案）"],
             state="readonly",
-            width=22,
+            width=28,
         )
         self.cb_quick_profile.pack(side=tk.RIGHT, padx=(0, 4))
         self.cb_quick_profile.bind("<<ComboboxSelected>>", self._on_quick_profile_selected)
@@ -661,12 +912,12 @@ class ModernLocalTrainerGUI:
         self.notebook.pack(fill=tk.BOTH, expand=True)
 
         tab_specs = [
-            ("train", " 🚀 快速训练 ", build_train_tab),
+            ("help", " 🏠 总工作台 ", build_help_tab),
+            ("train", " 🚀 训练与超参 ", build_train_tab),
             ("dataset", " 📂 数据与续炼 ", build_dataset_tab),
             ("models", " 📦 底模与框架 ", build_models_tab),
             ("cloud", " ☁️ 云端遥控 ", build_cloud_tab),
             ("profiles", " 🗂️ 任务档案 ", build_profiles_tab),
-            ("help", " 📖 指南与工具 ", build_help_tab),
         ]
         self.tab_frames = []
         self.tab_scrolls = []
@@ -695,6 +946,7 @@ class ModernLocalTrainerGUI:
         self.btn_start = self.monitor.btn_start
         self.btn_pause = self.monitor.btn_pause
         self.btn_stop = self.monitor.btn_stop
+        self.refresh_engine_driven_ui(rebuild_widgets=False)
 
     def _apply_initial_sash(self):
         """窗口首次布局稳定后设置左右 52%/48% 黄金比例。"""
@@ -716,13 +968,17 @@ class ModernLocalTrainerGUI:
             pass
         try:
             idx = self.notebook.index(self.notebook.select())
-            if idx == self.tab_index_map.get("cloud", 3):
+            if idx == self.tab_index_map.get("help", 0):
+                self.refresh_onboarding_checklist()
+            elif idx == self.tab_index_map.get("cloud", 4):
                 self.refresh_cloud_sync_summary()
-            elif idx == self.tab_index_map.get("profiles", 4):
+            elif idx == self.tab_index_map.get("profiles", 5):
                 self.refresh_profile_list()
             if 0 <= idx < len(self.tab_scrolls):
                 scroll = self.tab_scrolls[idx]
-                self.root.after_idle(scroll.refresh_scroll_region)
+                self.root.after_idle(
+                    lambda s=scroll: s.refresh_scroll_region() if (not self._closing and s.winfo_exists()) else None
+                )
         except Exception:
             pass
 
@@ -736,9 +992,227 @@ class ModernLocalTrainerGUI:
             self.notebook.select(self.tab_frames[index])
 
     # ==================== 配置收集、持久化与关闭保护 ====================
+    def _get_active_adapter(self):
+        adapter = getattr(self, "active_adapter", None)
+        if adapter is not None:
+            return adapter
+        return get_adapter(DEFAULT_MODEL_FAMILY, DEFAULT_ENGINE_ID)
+
+    def get_model_slot_var(self, config_key: str, create: bool = True):
+        """按槽位配置键返回对应 StringVar（兼容经典三槽位与动态新增槽位）。"""
+        legacy_map = {
+            "transformer_path": self.var_transformer_path,
+            "text_encoder_path": self.var_text_encoder_path,
+            "vae_path": self.var_vae_path,
+        }
+        if config_key in legacy_map:
+            return legacy_map[config_key]
+        if config_key in self.extra_model_slot_vars:
+            return self.extra_model_slot_vars[config_key]
+        if not create:
+            return None
+        var = tk.StringVar(value="")
+        self.extra_model_slot_vars[config_key] = var
+        return var
+
+    def sync_engine_selector_widgets(self):
+        """同步顶栏模型/引擎下拉框显示与可选值至当前激活适配器。"""
+        adapter = self.active_adapter
+        if hasattr(self, "var_model_family"):
+            self.var_model_family.set(adapter.model_family)
+        if hasattr(self, "var_engine_id"):
+            self.var_engine_id.set(adapter.engine_id)
+        if hasattr(self, "cb_model_family"):
+            self.cb_model_family.configure(values=self.engine_ctrl.get_family_display_options())
+            self.var_header_family_sel.set(self.engine_ctrl.format_family_value(adapter.model_family))
+        if hasattr(self, "cb_engine_id"):
+            self.cb_engine_id.configure(values=self.engine_ctrl.get_engine_display_options(adapter.model_family))
+            self.var_header_engine_sel.set(self.engine_ctrl.format_engine_value(adapter.model_family, adapter.engine_id))
+
+    def on_engine_selection_changed(self, _event=None, keep_family: bool = False):
+        """响应顶栏模型家族或训练引擎下拉框切换事件（支持双向生态防呆联动）。"""
+        fam = self.engine_ctrl.extract_code(self.var_header_family_sel.get(), DEFAULT_MODEL_FAMILY)
+        eng = self.engine_ctrl.extract_code(self.var_header_engine_sel.get(), "") if keep_family else None
+        self.engine_ctrl.switch_engine(
+            fam,
+            eng,
+            silent=False,
+            changed_by=("engine" if keep_family else "family"),
+        )
+
+    def refresh_engine_driven_ui(self, rebuild_widgets: bool = True):
+        """根据当前 active_adapter 刷新预设网格、底模槽位、引擎卡片及能力门控。"""
+        adapter = self.active_adapter
+        self.sync_engine_selector_widgets()
+        if hasattr(self, "var_engine_card_title"):
+            self.var_engine_card_title.set(f"🧩 底层训练核心引擎 ({adapter.display_name})")
+
+        if rebuild_widgets:
+            if hasattr(self, "preset_buttons_container"):
+                rebuild_preset_buttons(self)
+            if hasattr(self, "model_slots_container"):
+                rebuild_model_slots_ui(self)
+
+        btn_wb = getattr(self, "btn_open_native_workbench", None)
+        if btn_wb is not None:
+            try:
+                if adapter.capabilities.supports_repair_studio:
+                    btn_wb.pack(side=tk.RIGHT, padx=(4, 0))
+                else:
+                    btn_wb.pack_forget()
+            except Exception:
+                pass
+
+        if hasattr(self, "var_trainer_status"):
+            self.check_trainer_status()
+        if hasattr(self, "hp_grid"):
+            self.on_dynamic_controls_changed()
+            self.recalculate_math()
+            self.update_quick_status_summary()
+        self.refresh_onboarding_checklist()
+
+    def refresh_onboarding_checklist(self):
+        """同步更新顶栏生态胶囊、Tab 1 总工作台 4 步就绪状态灯与快速预设列表。"""
+        adapter = self._get_active_adapter()
+        fam = adapter.model_family
+        eng = adapter.engine_id
+
+        if hasattr(self, "var_header_active_route"):
+            self.var_header_active_route.set(f"🎯 {adapter.display_name} [{eng}] · 切换")
+
+        for (b_fam, b_eng), btn in getattr(self, "guide_ecosystem_buttons", {}).items():
+            try:
+                is_cur = (b_fam, b_eng) == (fam, eng)
+                btn.configure(
+                    bg=(self.accent_blue if is_cur else self.input_bg),
+                    fg=(self.on_accent if is_cur else self.text_main),
+                )
+                if hasattr(btn, "_base_bg"):
+                    btn._base_bg = self.accent_blue if is_cur else self.input_bg
+            except Exception:
+                pass
+
+        if hasattr(self, "var_guide_route_summary"):
+            prof_name = (getattr(self, "_active_profile_record", None) or {}).get("name") or getattr(self, "active_profile_id", "") or "未绑定草稿"
+            eco_note = "Kohaku 仅支持 MOSS-Image (5B)" if eng == "kohaku" else "Fizgig 全生态支持（Anima / Krea 2）"
+            self.var_guide_route_summary.set(
+                f"当前激活：{adapter.display_name} | {eco_note} | 绑定任务：{prof_name}"
+            )
+
+        # 1. 图集状态
+        if hasattr(self, "var_guide_step_dataset"):
+            if bool(self.var_multi_subset.get()):
+                en_subs = [s for s in self.subsets if s.get("enabled", True)]
+                tot = sum(count_images_in_dir(s.get("path", "")) for s in en_subs)
+                if tot > 0:
+                    self.var_guide_step_dataset.set(f"① 训练图集：✅ 已就绪 [多子集] {len(en_subs)} 组 / 共 {tot} 张图片")
+                else:
+                    self.var_guide_step_dataset.set("① 训练图集：⚠️ 多子集模式下有效图片为 0 张，请到 Tab 3 检查子集目录")
+            else:
+                ddir = self.var_data_dir.get().strip() or str((PROJECT_ROOT / "dataset").resolve())
+                cnt = count_images_in_dir(ddir)
+                if cnt > 0:
+                    self.var_guide_step_dataset.set(f"① 训练图集：✅ 已就绪 {cnt} 张图片 ({ddir})")
+                else:
+                    self.var_guide_step_dataset.set(f"① 训练图集：⚠️ 目录暂无图片 ({ddir})，点下方【📂 打开图集目录放图】")
+
+        # 2. 底模与引擎环境状态
+        if hasattr(self, "var_guide_step_models"):
+            slots = [s for s in adapter.get_model_slots() if s.required]
+            ready_cnt = 0
+            miss_keys = []
+            for s in slots:
+                vp = self.get_model_slot_var(s.config_key, create=True).get().strip()
+                if vp and Path(vp).is_file():
+                    ready_cnt += 1
+                else:
+                    miss_keys.append(s.slot_key)
+            tot_cnt = len(slots)
+            if tot_cnt > 0 and ready_cnt == tot_cnt:
+                self.var_guide_step_models.set(f"② 底层大模型：✅ 全 {tot_cnt} 项必选底模均已锁定就绪")
+            else:
+                self.var_guide_step_models.set(
+                    f"② 底层大模型：⚠️ 就绪 {ready_cnt}/{tot_cnt}（缺 {', '.join(miss_keys)}），可放进 models/、自动扫描或点拉取"
+                )
+
+        if hasattr(self, "var_guide_step_engine"):
+            eng_ok = adapter.is_installed(PROJECT_ROOT)
+            ver_txt = f" v{get_local_fizgig_version(adapter.get_trainer_dir(PROJECT_ROOT))}" if eng == "fizgig" and eng_ok else ""
+            py_exe = self.var_train_python.get().strip() or resolve_train_python(
+                "",
+                self.var_comfy_dir.get().strip(),
+                engine_id=eng,
+                engine_runtimes=getattr(self, "_engine_runtimes", None),
+            )
+            py_ok = bool(py_exe and Path(py_exe).is_file())
+            eng_lbl = f"✅ {eng}{ver_txt} 源码就绪" if eng_ok else f"❌ 缺少 {eng} 引擎源码"
+            py_lbl = f"✅ 环境 {Path(py_exe).parent.parent.name if py_exe else ''}/{Path(py_exe).name}" if py_ok else "⚠️ 未配置独立 Python"
+            self.var_guide_step_engine.set(f"   引擎与环境：{eng_lbl}  |  {py_lbl}")
+
+        # 3. 快速预设列表同步
+        if hasattr(self, "cb_guide_quick_preset"):
+            presets = adapter.get_presets()
+            labels = []
+            id_map = {}
+            for p in presets:
+                lbl = f"{p.get('label', p['id'])} [{p['id']}]"
+                labels.append(lbl)
+                id_map[lbl] = p["id"]
+            self._guide_preset_id_map = id_map
+            self.cb_guide_quick_preset.configure(values=labels)
+            cur_pid = getattr(self, "_active_preset_id", None)
+            chosen_lbl = next((l for l, pid in id_map.items() if pid == cur_pid), (labels[0] if labels else ""))
+            if hasattr(self, "var_guide_quick_preset") and (self.var_guide_quick_preset.get() not in id_map or cur_pid):
+                self.var_guide_quick_preset.set(chosen_lbl)
+
+        # 4. 启动汇总
+        if hasattr(self, "var_guide_step_launch"):
+            tc_map = {"local": "💻 本机炼丹", "kaggle_t4x2": "☁️ Kaggle 双卡 T4", "kaggle_t4x1": "⚡ Kaggle 单卡 T4"}
+            tc_txt = tc_map.get((self.var_target_compute.get() or "local").strip().lower(), "💻 本机")
+            lora_n = self.var_lora_name.get().strip() or "my_lora"
+            self.var_guide_step_launch.set(
+                f"④ 启动就绪：{tc_txt}  |  产出名: {lora_n}  |  Algo: {self.var_algo.get()} Rank {self.var_rank.get()} LR {self.var_lr.get()}"
+            )
+
+    def apply_guide_quick_preset(self):
+        """应用 Tab 1 总工作台快速预设下拉框所选模板，并刷新向导状态灯。"""
+        lbl = self.var_guide_quick_preset.get().strip() if hasattr(self, "var_guide_quick_preset") else ""
+        pid = getattr(self, "_guide_preset_id_map", {}).get(lbl)
+        if not pid:
+            presets = self._get_active_adapter().get_presets()
+            pid = presets[0]["id"] if presets else ""
+        if pid:
+            self.apply_preset(pid)
+            self.refresh_onboarding_checklist()
+
+    @staticmethod
+    def _extract_gpu_device_id(raw_gpu_sel: str) -> str:
+        """提取显卡下拉框物理序号前缀（兼容单卡 '0: ...' 与多卡 '0,1: ...'）。"""
+        s = str(raw_gpu_sel or "auto").strip()
+        if ":" in s:
+            s = s.split(":", 1)[0].strip()
+        return s or "auto"
+
     def _collect_raw_params(self) -> dict:
-        """收集全量图形界面变量（单/多子集、基础超参、18 项高阶参数、底模与续炼路径）。"""
+        """收集全量图形界面变量（二维模型/引擎、单/多子集、基础超参、高阶参数、底模与续炼路径）。"""
+        adapter = getattr(self, "active_adapter", None)
+        fam = adapter.model_family if adapter is not None else self.var_model_family.get().strip()
+        eng = adapter.engine_id if adapter is not None else self.var_engine_id.get().strip()
+        speed_var = self.get_model_slot_var("speed_lora_path", create=False)
+        gpu_raw = self.var_gpu_device.get().strip() or "auto"
+        gpu_clean = self._extract_gpu_device_id(gpu_raw)
+        tc_val = self.var_target_compute.get().strip().lower() or "local"
+        if "," in gpu_clean:
+            active_gpus = max(1, len([x for x in gpu_clean.split(",") if x.strip()]))
+        elif getattr(self, "_active_gpus_override", 1) > 1:
+            active_gpus = int(self._active_gpus_override)
+        elif tc_val == "kaggle_t4x2":
+            active_gpus = 2
+        else:
+            active_gpus = 1
         return {
+            "model_family": fam or DEFAULT_MODEL_FAMILY,
+            "engine": eng or DEFAULT_ENGINE_ID,
             "data_dir": self.var_data_dir.get().strip(),
             "multi_subset": bool(self.var_multi_subset.get()),
             "subsets": self.subsets,
@@ -749,6 +1223,8 @@ class ModernLocalTrainerGUI:
             "transformer_path": self.var_transformer_path.get().strip(),
             "text_encoder_path": self.var_text_encoder_path.get().strip(),
             "vae_path": self.var_vae_path.get().strip(),
+            "speed_lora_path": speed_var.get().strip() if speed_var is not None else "",
+            "active_gpus": active_gpus,
             "copy_to_comfy_loras": bool(self.var_copy_comfy.get()),
             "precision": self.var_precision.get(),
             "base_precision": self.var_base_precision.get(),
@@ -832,8 +1308,14 @@ class ModernLocalTrainerGUI:
         }
 
     def save_local_config(self):
+        self.engine_ctrl.snapshot_active_engine_slots()
         payload = self._collect_raw_params()
         payload["active_profile_id"] = getattr(self, "active_profile_id", "")
+        payload["active_model_family"] = self.active_adapter.model_family
+        payload["active_engine"] = self.active_adapter.engine_id
+        payload["engine_runtimes"] = getattr(self, "_engine_runtimes", {})
+        payload["engine_models"] = getattr(self, "_engine_models", {})
+        payload["ui_theme"] = getattr(self, "ui_theme", "dark")
         save_local_config(self.config_file, payload)
 
     def on_closing(self):
@@ -890,29 +1372,77 @@ class ModernLocalTrainerGUI:
                 return
             self._user_stopped = True
             self._closing = True
-            if self._ui_queue_job is not None:
-                try:
-                    self.root.after_cancel(self._ui_queue_job)
-                except Exception:
-                    pass
-            self.monitor.stop_metrics_polling()
+            self._cancel_managed_after_jobs()
             force_kill_process_tree(self.process.pid)
         else:
             self._closing = True
-            if self._ui_queue_job is not None:
-                try:
-                    self.root.after_cancel(self._ui_queue_job)
-                except Exception:
-                    pass
-            self.monitor.stop_metrics_polling()
+            self._cancel_managed_after_jobs()
         self.root.destroy()
 
-    # ==================== 动态交互、折叠抽屉与 9 套预设应用 ====================
+    # ==================== 动态交互、折叠抽屉与预设应用 ====================
     def on_dynamic_controls_changed(self):
-        """根据 Algo=LoKr、DoRA 开启、Timestep=uniform 及显存档位动态显示或锁定对应控件。"""
+        """根据激活引擎能力矩阵与 Algo=LoKr、DoRA 开启、Timestep=slide 及显存档位动态显示或锁定对应控件。"""
         try:
+            adapter = self._get_active_adapter()
+            caps = adapter.capabilities
+            prev_sup = getattr(self, "_suppress_var_traces", False)
+            self._suppress_var_traces = True
+            try:
+                if adapter.engine_id == "fizgig":
+                    prec_vals = ["bf16", "int8", "nf4", "auto"]
+                    if hasattr(self, "cb_precision"):
+                        self.cb_precision.configure(values=prec_vals)
+                    cur_p = (self.var_precision.get() or "bf16").strip().lower()
+                    if cur_p not in prec_vals:
+                        self.var_precision.set("int8" if adapter.model_family == "krea2" else "bf16")
+
+                    algo_vals = ["lora", "lokr"]
+                    if hasattr(self, "cb_algo"):
+                        self.cb_algo.configure(values=algo_vals)
+                    if (self.var_algo.get() or "lora").strip().lower() not in algo_vals:
+                        self.var_algo.set("lora")
+
+                    opt_vals = ["adamw", "adamw8bit", "automagic3"]
+                    if hasattr(self, "cb_optimizer"):
+                        self.cb_optimizer.configure(values=opt_vals)
+                    cur_opt = (self.var_optimizer.get() or "adamw").strip().lower()
+                    if cur_opt == "adamw8bit_kernel":
+                        self.var_optimizer.set("adamw8bit")
+                    elif cur_opt not in opt_vals:
+                        self.var_optimizer.set("adamw")
+
+                    if hasattr(self, "lbl_save_every"):
+                        self.lbl_save_every.configure(text="每 N 轮存盘 (Epoch):")
+                else:
+                    if hasattr(self, "cb_precision"):
+                        self.cb_precision.configure(values=["bf16", "fp16"])
+                    if (self.var_precision.get() or "bf16").strip().lower() not in ("bf16", "fp16"):
+                        self.var_precision.set("bf16")
+
+                    if hasattr(self, "cb_algo"):
+                        self.cb_algo.configure(values=["lora", "loha", "lokr", "oft", "tlora"])
+
+                    k_opts = ["adamw", "adamw16", "adamw8bit_kernel", "muon"]
+                    if hasattr(self, "cb_optimizer"):
+                        self.cb_optimizer.configure(values=k_opts)
+                    cur_opt = (self.var_optimizer.get() or "adamw").strip().lower()
+                    if cur_opt == "adamw8bit":
+                        self.var_optimizer.set("adamw8bit_kernel")
+                    elif cur_opt not in k_opts:
+                        self.var_optimizer.set("adamw")
+
+                    if hasattr(self, "lbl_save_every"):
+                        self.lbl_save_every.configure(text="每 N 步存盘:")
+            finally:
+                self._suppress_var_traces = prev_sup
+
             algo = (self.var_algo.get() or "lora").strip().lower()
-            if algo in ("oft", "tlora"):
+            if not caps.supports_dora:
+                if bool(self.var_dora.get()):
+                    self.var_dora.set(False)
+                if hasattr(self, "tgl_dora"):
+                    self.tgl_dora.set_disabled(True, "DoRA：当前引擎不支持")
+            elif algo in ("oft", "tlora"):
                 if bool(self.var_dora.get()):
                     self.var_dora.set(False)
                 if hasattr(self, "tgl_dora"):
@@ -979,7 +1509,7 @@ class ModernLocalTrainerGUI:
                 else:
                     self.cb_mu.config(state="normal")
             if hasattr(self, "slide_row") and hasattr(self, "aug_row"):
-                if ts_mode == "slide":
+                if ts_mode == "slide" and caps.supports_slide_timestep:
                     self.slide_row.pack(fill=tk.X, pady=(0, 5), before=self.aug_row)
                 else:
                     self.slide_row.pack_forget()
@@ -1005,11 +1535,17 @@ class ModernLocalTrainerGUI:
                     self.lbl_preview_guard.config(text="")
 
             teacher_ok, t_prec, _t_reason = can_enable_teacher_distill(vram_p, det_gb, tc_val)
+            if not caps.supports_teacher_distill:
+                teacher_ok = False
             if not teacher_ok and hasattr(self, "var_teacher_mode"):
                 if str(self.var_teacher_mode.get() or "none").strip().lower() != "none":
                     self.var_teacher_mode.set("none")
             if hasattr(self, "cb_teacher_mode") and hasattr(self, "ent_distill_weight") and hasattr(self, "lbl_teacher_guard"):
-                if not teacher_ok:
+                if not caps.supports_teacher_distill:
+                    self.cb_teacher_mode.config(state="disabled")
+                    self.ent_distill_weight.config(state="disabled")
+                    self.lbl_teacher_guard.config(text="当前引擎未使用 Teacher 蒸馏")
+                elif not teacher_ok:
                     self.cb_teacher_mode.config(state="disabled")
                     self.ent_distill_weight.config(state="disabled")
                     self.lbl_teacher_guard.config(text="⚠️ <=12G防OOM禁用")
@@ -1021,10 +1557,10 @@ class ModernLocalTrainerGUI:
                     )
 
             train_scroll = getattr(self, "tab_scroll_map", {}).get("train")
-            if train_scroll is None and hasattr(self, "tab_scrolls") and self.tab_scrolls:
-                train_scroll = self.tab_scrolls[0]
+            if train_scroll is None and hasattr(self, "tab_scrolls") and "train" in getattr(self, "tab_index_map", {}):
+                train_scroll = self.tab_scrolls[self.tab_index_map["train"]]
             if train_scroll is not None:
-                self.root.after_idle(train_scroll.refresh_scroll_region)
+                self._schedule_scroll_refresh(train_scroll)
         except Exception:
             pass
 
@@ -1042,13 +1578,14 @@ class ModernLocalTrainerGUI:
             self._adv_expanded = True
             self.on_dynamic_controls_changed()
         train_scroll = getattr(self, "tab_scroll_map", {}).get("train")
-        if train_scroll is None and hasattr(self, "tab_scrolls") and self.tab_scrolls:
-            train_scroll = self.tab_scrolls[0]
+        if train_scroll is None and hasattr(self, "tab_scrolls") and "train" in getattr(self, "tab_index_map", {}):
+            train_scroll = self.tab_scrolls[self.tab_index_map["train"]]
         if train_scroll is not None:
-            self.root.after_idle(train_scroll.refresh_scroll_region)
+            self._schedule_scroll_refresh(train_scroll)
 
     def _reset_advanced_defaults(self):
         """加载常规基础预设前重置高阶参数默认态，防止上一模板残留特殊优化器或 Dropout。"""
+        self._active_gpus_override = 1
         self.var_lokr_factor.set(ADVANCED_DEFAULTS["lokr_factor"])
         self.var_lokr_full_matrix.set(ADVANCED_DEFAULTS["lokr_full_matrix"])
         self.var_lokr_decompose_both.set(ADVANCED_DEFAULTS["lokr_decompose_both"])
@@ -1092,19 +1629,19 @@ class ModernLocalTrainerGUI:
             self.var_tlora_alpha.set(ADVANCED_DEFAULTS["tlora_alpha"])
 
     def highlight_active_preset(self, preset_id: str):
-        """高亮当前激活的黄金预设按钮，并恢复其余预设的基准暗色外观。"""
+        """高亮当前激活的黄金预设按钮，并恢复其余预设的基准配色。"""
         self._active_preset_id = preset_id
         for pid, btn in self.preset_buttons.items():
             base_bg, base_fg, active_bg = self._preset_base_styles.get(pid, (self.input_bg, self.text_main, self.accent_blue))
             if pid == preset_id:
-                btn.set_colors(active_bg, "#11111b", active_bg, active_bg)
+                btn.set_colors(active_bg, self.on_accent, active_bg, active_bg)
             else:
-                hover_bg = self.input_bg if base_bg != "#45475a" else "#52556b"
-                btn.set_colors(base_bg, base_fg, hover_bg, active_bg)
+                btn.set_colors(base_bg, base_fg, None, active_bg)
 
     def apply_preset(self, preset_id: str):
-        """应用 core.presets 中声明的 9 套场景预设，并按当前目标算力自动派生 cloud/local 参数与同步联动。"""
-        preset = get_preset_by_id(preset_id)
+        """应用当前激活 EngineAdapter 声明的场景预设，并按当前目标算力自动派生 cloud/local 参数与同步联动。"""
+        adapter = self._get_active_adapter()
+        preset = adapter.get_preset_by_id(preset_id)
         if not preset:
             return
 
@@ -1113,7 +1650,12 @@ class ModernLocalTrainerGUI:
         self._apply_subset_panel_visibility()
 
         target_compute = (self.var_target_compute.get() or "local").strip().lower()
-        resolved_vals, cloud_notes = resolve_preset_for_target(preset_id, target_compute)
+        resolved_vals, cloud_notes = adapter.resolve_preset_for_target(preset_id, target_compute)
+        cloud_notes = list(cloud_notes or [])
+        try:
+            self._active_gpus_override = max(1, int(resolved_vals.get("active_gpus", 1) or 1))
+        except (TypeError, ValueError):
+            self._active_gpus_override = 1
 
         from core.presets import DEFAULT_LEGACY_TRIGGERS, DEFAULT_PLACEHOLDER_LORA_NAMES
 
@@ -1147,6 +1689,12 @@ class ModernLocalTrainerGUI:
             "weight_decay": self.var_weight_decay,
             "timestep": self.var_timestep,
         }
+        if hasattr(self, "var_precision"):
+            var_map["precision"] = self.var_precision
+        if hasattr(self, "var_resolution"):
+            var_map["resolution"] = self.var_resolution
+        if hasattr(self, "var_save_every"):
+            var_map["save_every"] = self.var_save_every
         if hasattr(self, "var_timestep_mu_end"):
             var_map["timestep_mu_end"] = self.var_timestep_mu_end
         if hasattr(self, "var_timestep_slide_window"):
@@ -1172,194 +1720,107 @@ class ModernLocalTrainerGUI:
 
         if target_compute != "local":
             cloud_notes.extend(self._apply_target_save_and_ema(target_compute))
-        else:
+        elif adapter.engine_id == "kohaku":
             self.var_save_every.set("100")
 
         self.on_dynamic_controls_changed()
         self.recalculate_math()
         self.update_quick_status_summary()
         self.highlight_active_preset(preset_id)
+        if hasattr(self, "refresh_onboarding_checklist"):
+            self.refresh_onboarding_checklist()
         if hasattr(self, "_schedule_dirty_check"):
             self._schedule_dirty_check()
-        dialog_msg = preset["dialog_message"]
+        dialog_msg = preset.get("dialog_message", "")
         if cloud_notes:
             dialog_msg += "\n\n【☁️ 云端算力自动适配】\n" + "\n".join(f"• {n}" for n in cloud_notes)
-        messagebox.showinfo(preset["dialog_title"], dialog_msg)
+        if dialog_msg:
+            messagebox.showinfo(preset.get("dialog_title", preset.get("label", "预设已应用")), dialog_msg)
 
-    # ==================== 引擎管理、底模扫描与输出预览 ====================
+    # ==================== 引擎管理、更新检索与工作台调度（转发至控制器） ====================
     def check_trainer_status(self):
-        trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
-        if is_trainer_ready(trainer_dir):
-            self.var_trainer_status.set("✅ 已就绪：KohakuMossTrainer 引擎完整存在（可直接启动）")
-        elif trainer_dir.exists():
-            self.var_trainer_status.set("⚠️ 目录存在但未发现 pyproject.toml / src/kohakumoss，请点击右方【一键安装 / 同步引擎】修复")
-        else:
-            self.var_trainer_status.set("❌ 未安装：尚未下载 KohakuMossTrainer 引擎，请点击右方按钮自动拉取")
+        return self.engine_ctrl.check_trainer_status()
 
     def open_trainer_folder(self):
-        try:
-            open_in_explorer(str(PROJECT_ROOT / "KohakuMossTrainer"))
-        except Exception as err:
-            messagebox.showerror("打开失败", str(err))
+        return self.engine_ctrl.open_trainer_folder()
 
     def open_trainer_github(self):
-        webbrowser.open("https://github.com/KohakuBlueleaf/KohakuMossTrainer")
+        return self.engine_ctrl.open_trainer_github()
+
+    def open_native_workbench(self):
+        return self.engine_ctrl.open_native_workbench()
 
     def patch_trainer_manually(self):
-        trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
-        if not is_trainer_ready(trainer_dir):
-            messagebox.showwarning("引擎未找到", "未发现完整的 KohakuMossTrainer（缺少 pyproject.toml 或 src/kohakumoss），请先点击【一键安装 / 同步引擎】。")
-            return
-        try:
-            import train_local
-
-            train_local.apply_compatibility_patches(trainer_dir)
-            self.check_trainer_status()
-            self.monitor.log("[系统] 已完成 KohakuMossTrainer 全套兼容补丁修复。\n")
-            messagebox.showinfo("修复完成", "已注入 PyTorch 兼容补丁与调度器防护！")
-        except Exception as err:
-            messagebox.showerror("修补失败", str(err))
+        return self.engine_ctrl.patch_trainer_manually()
 
     @staticmethod
     def _force_rmtree(target: Path):
-        """清除只读属性后安全删除临时或残缺目录（兼容 Windows .git pack 只读文件）。"""
-        if not target.exists():
-            return
-        for item in target.rglob("*"):
-            try:
-                os.chmod(item, stat.S_IWRITE)
-            except Exception:
-                pass
-        try:
-            os.chmod(target, stat.S_IWRITE)
-        except Exception:
-            pass
-        shutil.rmtree(target, ignore_errors=True)
+        return EngineController.force_rmtree(target)
 
     @staticmethod
     def _backup_trainer_user_data(trainer_dir: Path, backup_dir: Path):
-        """在替换损坏目录前备份用户训练产物与自定义配置，防止历史 runs/ 丢失。"""
-        if backup_dir.exists():
-            ModernLocalTrainerGUI._force_rmtree(backup_dir)
-        for rel in ("runs", os.path.join("configs", "user")):
-            src = trainer_dir / rel
-            if src.exists():
-                dst = backup_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst, dirs_exist_ok=True)
+        return EngineController.backup_trainer_user_data(trainer_dir, backup_dir)
 
     @staticmethod
     def _restore_trainer_user_data(backup_dir: Path, trainer_dir: Path):
-        """恢复之前备份的 runs/ 与 configs/user/ 目录。"""
-        if not backup_dir.exists():
-            return
-        for rel in ("runs", os.path.join("configs", "user")):
-            src = backup_dir / rel
-            if src.exists():
-                dst = trainer_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst, dirs_exist_ok=True)
+        return EngineController.restore_trainer_user_data(backup_dir, trainer_dir)
 
     def download_or_clone_trainer(self):
-        """无损下载或同步 KohakuMossTrainer（解决补丁脏工作区 git pull 失败并走系统代理）。"""
-        trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
-        already_ready = is_trainer_ready(trainer_dir)
-        if already_ready:
-            proceed = messagebox.askyesno(
-                "引擎已就绪",
-                "检测到 KohakuMossTrainer 已完整安装！\n"
-                "是否拉取官方仓库最新提交并自动重打兼容补丁？（全程保留 runs/ 断点与 configs/user/ 配置）",
-            )
-            if not proceed:
-                return
+        return self.engine_ctrl.download_or_clone_trainer()
 
-        def _worker():
-            self._enqueue_ui(lambda: self.var_trainer_status.set("⏳ 正在无损安装/同步 KohakuMossTrainer，请稍候..."))
-            self._enqueue_ui(lambda: self.monitor.log("[引擎] 开始执行无损检查与 KohakuMossTrainer 同步...\n"))
-            res = update_trainer_engine_clean(
-                trainer_dir,
-                PROJECT_ROOT,
-                on_log=lambda txt: self._enqueue_ui(lambda t=txt: self.monitor.log(t)),
-            )
-            self._enqueue_ui(self.check_trainer_status)
-            if res.get("ok"):
-                self._enqueue_ui(lambda: self.monitor.log("[引擎] KohakuMossTrainer 已同步并完成兼容修补！\n"))
-                self._enqueue_ui(lambda: messagebox.showinfo("同步成功", "KohakuMossTrainer 核心引擎已同步至最新提交并完成兼容修补！"))
-            else:
-                err_msg = res.get("error") or "同步失败"
-                self._enqueue_ui(lambda e=err_msg: self.monitor.log(f"❌ [引擎] {e}\n"))
-                self._enqueue_ui(lambda e=err_msg: messagebox.showerror("同步失败", e))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    # ==================== 一键检索更新、缺失底模下载、跨机环境选择器与硬件诊断 ====================
     def check_for_updates(self, silent: bool = False):
-        """检查主程序与 KohakuMossTrainer 引擎更新；silent=True 仅在发现未跳过新版时高亮按钮，绝不强打断用户。"""
-        if not silent:
-            self.btn_check_update.configure(text="⏳ 正在检测...")
+        return self.update_ctrl.check_for_updates(silent=silent)
 
-        def _worker():
-            app_info = check_app_update(APP_VERSION)
-            trn_info = check_trainer_update(PROJECT_ROOT / "KohakuMossTrainer")
+    def _open_update_confirm_dialog(self, app_info: dict, trn_info: dict):
+        return self.update_ctrl.open_update_confirm_dialog(app_info, trn_info)
+
+    def refresh_train_env_status(self):
+        """根据当前激活引擎的 train_python 重新探测并更新独立环境状态文字。"""
+        adapter = self._get_active_adapter()
+        cur_py = self.var_train_python.get().strip()
+        if cur_py and not is_project_isolated_python(cur_py, PROJECT_ROOT, require_exists=True):
+            cur_py = ""
+            self.var_train_python.set("")
+        py_exe = cur_py or resolve_train_python(
+            "",
+            self.var_comfy_dir.get().strip(),
+            engine_id=adapter.engine_id,
+            engine_runtimes=getattr(self, "_engine_runtimes", None),
+        )
+        if not py_exe:
+            self.var_train_env_stat.set(
+                f"⚠️ 尚未安装 {adapter.display_name} 专属独立环境，请点击上方【⚡ 一键安装独立环境】自动部署。"
+            )
+            return
+
+        def _probe_bg():
+            info = probe_python_runtime(
+                py_exe,
+                source="当前配置",
+                trainer_dir=adapter.get_trainer_dir(PROJECT_ROOT),
+                engine_id=adapter.engine_id,
+            )
 
             def _apply():
-                self._latest_update_info = app_info
-                self._latest_trainer_update_info = trn_info
-                has_app = bool(app_info.get("ok") and app_info.get("has_update"))
-                has_trn = bool(trn_info.get("ok") and trn_info.get("has_update"))
-                rver = str(app_info.get("remote_version") or "")
-
-                if has_app:
-                    self.btn_check_update.configure(
-                        text=f"⬆️ 新版本 v{rver}",
-                        fg="#11111b",
-                        bg=self.accent_peach,
-                    )
-                elif has_trn:
-                    self.btn_check_update.configure(
-                        text="⬆️ 引擎可更新",
-                        fg="#11111b",
-                        bg=self.accent_yellow,
-                    )
-                else:
-                    self.btn_check_update.configure(
-                        text="🔄 检查更新",
-                        fg=self.text_sub,
-                        bg=self.input_bg,
-                    )
-
-                if silent:
-                    if has_app and rver == self._skipped_update_version:
-                        self.btn_check_update.configure(text="🔄 检查更新", fg=self.text_sub, bg=self.input_bg)
+                cur_ad = self._get_active_adapter()
+                if cur_ad.engine_id != adapter.engine_id:
                     return
-
-                if not app_info.get("ok") and not trn_info.get("ok"):
-                    messagebox.showwarning("检索失败", f"未能连接 GitHub 检查更新：\n{app_info.get('error') or trn_info.get('error')}")
-                    return
-
-                if not has_app and not has_trn:
-                    messagebox.showinfo(
-                        "已是最新版本",
-                        f"主程序当前版本：v{APP_VERSION}（已是最新）\n"
-                        f"KohakuMossTrainer 本地提交：{trn_info.get('local_sha', '未知')}",
-                    )
-                    return
-
-                self._open_update_confirm_dialog(app_info, trn_info)
+                if not self.var_train_python.get().strip() and info.get("usable_for_train") and info.get("path"):
+                    self.var_train_python.set(info["path"])
+                self.var_train_env_stat.set(info.get("label") or f"当前解释器: {py_exe}")
 
             self._enqueue_ui(_apply)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_probe_bg, daemon=True).start()
 
-    def _open_update_confirm_dialog(self, app_info: dict, trn_info: dict):
-        """弹出更新确认窗：展示版本差异、变更日志与用户数据保护清单，由用户确认后才下载替换。"""
-        has_app = bool(app_info.get("ok") and app_info.get("has_update"))
-        has_trn = bool(trn_info.get("ok") and trn_info.get("has_update"))
-        rver = str(app_info.get("remote_version") or APP_VERSION)
+    def open_model_download_dialog(self):
+        """打开数据驱动一键拉取缺失底模对话框（高 DPI 底部锚定 + 非模态外部进度条与断点续传）。"""
+        adapter = self._get_active_adapter()
+        slots = adapter.get_model_slots()
+        catalog = adapter.get_model_catalog()
 
         dlg = tk.Toplevel(self.root)
-        dlg.title("发现新版本 - 确认更新安装")
-        dlg.geometry("680x520")
+        dlg.title(f"从 Hugging Face / 国内镜像拉取 {adapter.display_name} 缺失底模")
         dlg.configure(bg=self.bg_dark)
         dlg.transient(self.root)
         dlg.grab_set()
@@ -1368,347 +1829,281 @@ class ModernLocalTrainerGUI:
         wrap = tk.Frame(dlg, bg=self.bg_dark, padx=14, pady=12)
         wrap.pack(fill=tk.BOTH, expand=True)
 
+        btn_row = tk.Frame(wrap, bg=self.bg_dark)
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
         tk.Label(
             wrap,
-            text="⬆️ 检测到可用更新，请核对变更内容后决定是否安装：",
+            text=f"⬇️ 勾选需要补齐的 {adapter.display_name} 底座组件（支持 .part 断点续传，自动存入 ./models/）：",
             bg=self.bg_dark,
             fg=self.accent_blue,
-            font=(self.font_family, 11, "bold"),
+            font=(self.font_family, 10, "bold"),
             anchor="w",
         ).pack(fill=tk.X, pady=(0, 8))
 
-        opt_card = tk.Frame(wrap, bg=self.card_bg, padx=10, pady=8)
-        opt_card.pack(fill=tk.X, pady=(0, 8))
+        grid = tk.Frame(wrap, bg=self.card_bg, padx=10, pady=10)
+        grid.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        grid.columnconfigure(1, weight=1)
 
-        var_upd_app = tk.BooleanVar(value=has_app)
-        var_upd_trn = tk.BooleanVar(value=has_trn and not has_app)
-        ttk.Checkbutton(
-            opt_card,
-            text=f"更新主控台 (v{APP_VERSION} -> v{rver})" + ("" if has_app else " [当前已是最新]"),
-            variable=var_upd_app,
-            state=("normal" if has_app else "disabled"),
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            opt_card,
-            text=(
-                f"同步 KohakuMossTrainer 引擎 ({trn_info.get('local_sha', '?')} -> {trn_info.get('remote_sha', '?')})"
-                if trn_info.get("ok")
-                else "同步 KohakuMossTrainer 引擎"
-            ),
-            variable=var_upd_trn,
-        ).pack(anchor="w", pady=(4, 0))
+        target_models_root = PROJECT_ROOT / "models"
 
-        tk.Label(
+        def _resume_hint(meta_obj: dict) -> str:
+            st = get_model_resume_status(meta_obj, target_models_root)
+            sz_h = str(meta_obj.get("size_hint") or "").strip()
+            parts = [sz_h] if sz_h else []
+            if st.get("part_bytes", 0) > 0:
+                parts.append(f"可续传 {format_bytes_human(st['part_bytes'])}")
+            return (" · " + " | ".join(parts)) if parts else ""
+
+        slot_controls = []
+        row_idx = 0
+        for slot in slots:
+            var_path = self.get_model_slot_var(slot.config_key, create=True)
+            has_file = bool(var_path.get().strip() and Path(var_path.get().strip()).is_file())
+            cands = [k for k in (slot.catalog_keys or ()) if k in catalog and catalog[k].get("repo_id")]
+            if not cands:
+                continue
+
+            var_chk = tk.BooleanVar(value=(slot.required and not has_file))
+            var_key = tk.StringVar(value=cands[0])
+            status_tag = " [已有]" if has_file else (" [可选]" if not slot.required else " [缺失]")
+            ttk.Checkbutton(grid, text=f"{slot.label}{status_tag}", variable=var_chk).grid(row=row_idx, column=0, sticky="w", pady=4)
+
+            if len(cands) > 1:
+                disp_map = {f"{k} | {catalog[k].get('label', k)}{_resume_hint(catalog[k])}": k for k in cands}
+                rev_map = {v: k for k, v in disp_map.items()}
+                var_disp = tk.StringVar(value=rev_map[cands[0]])
+                cb = ttk.Combobox(grid, textvariable=var_disp, values=list(disp_map.keys()), state="readonly", width=42)
+                cb.grid(row=row_idx, column=1, sticky="ew", padx=8)
+                cb.bind("<<ComboboxSelected>>", lambda _e, vd=var_disp, vk=var_key, dm=disp_map: vk.set(dm.get(vd.get(), cands[0])))
+            else:
+                meta = catalog[cands[0]]
+                ttk.Label(grid, text=f"{cands[0]} ({meta.get('filename', '')}){_resume_hint(meta)}").grid(row=row_idx, column=1, sticky="w", padx=8)
+
+            slot_controls.append((slot, var_chk, var_key))
+            row_idx += 1
+
+        var_mirror = tk.StringVar(value="auto")
+        ttk.Label(grid, text="下载线路偏好:").grid(row=row_idx, column=0, sticky="w", pady=(8, 2))
+        ttk.Combobox(grid, textvariable=var_mirror, values=["auto", "hf_mirror", "huggingface"], state="readonly", width=26).grid(row=row_idx, column=1, sticky="ew", padx=8, pady=(8, 2))
+
+        hint_lbl = tk.Label(
             wrap,
-            text="🛡️ 安全承诺：更新绝不覆盖或删除 local_config.json、task_profiles/、models/、dataset/、output/、venv/、runtime/ 与 runs/ 断点。",
+            text="提示：auto 会在有系统代理时直连 HF，否则自动优选国内镜像 hf-mirror.com（点击开始将弹出外部可视进度窗）",
             bg=self.bg_dark,
-            fg=self.accent_green,
-            font=(self.font_family, 8, "bold"),
+            fg=self.accent_yellow,
+            font=(self.font_family, 8),
             anchor="w",
             wraplength=640,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(0, 6))
-
-        txt_box = tk.Text(
-            wrap,
-            bg=self.card_bg,
-            fg=self.text_main,
-            font=(self.font_family, 9),
-            wrap=tk.WORD,
-            height=13,
-            relief=tk.FLAT,
-            padx=8,
-            pady=8,
         )
-        txt_box.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-        notes_preview = ""
-        if has_app:
-            notes_preview += f"=== 主程序 {app_info.get('title') or ('v' + rver)} ===\n{app_info.get('notes') or '详见发行页。'}\n\n"
-        if has_trn:
-            notes_preview += f"=== KohakuMossTrainer 最新提交 ({trn_info.get('remote_sha')}) ===\n{trn_info.get('commit_message', '')}\n"
-        txt_box.insert("1.0", notes_preview.strip() or "暂无更新说明。")
-        txt_box.configure(state=tk.DISABLED)
-
-        var_prog_stat = tk.StringVar(value="就绪：等待您的确认")
-        tk.Label(wrap, textvariable=var_prog_stat, bg=self.bg_dark, fg=self.accent_yellow, font=(self.font_family, 8), anchor="w").pack(fill=tk.X)
-        pb = ttk.Progressbar(wrap, mode="determinate", maximum=100)
-        pb.pack(fill=tk.X, pady=(2, 8))
-
-        btn_row = tk.Frame(wrap, bg=self.bg_dark)
-        btn_row.pack(fill=tk.X)
-        cancel_evt = threading.Event()
-
-        def _on_skip():
-            if has_app:
-                self._skipped_update_version = rver
-                self.save_local_config()
-                self.btn_check_update.configure(text="🔄 检查更新", fg=self.text_sub, bg=self.input_bg)
-            dlg.destroy()
-
-        def _on_confirm():
-            if self.is_training or self._cloud_busy:
-                messagebox.showwarning("任务运行中", "请先暂停或结束当前的本地训练与云端上传任务后再执行更新！", parent=dlg)
-                return
-            if not var_upd_app.get() and not var_upd_trn.get():
-                messagebox.showinfo("提示", "请至少勾选一项要更新的组件。", parent=dlg)
-                return
-
-            btn_confirm.configure(state=tk.DISABLED)
-
-            def _install_worker():
-                try:
-                    if var_upd_trn.get():
-                        self._enqueue_ui(lambda: var_prog_stat.set("⏳ 正在同步 KohakuMossTrainer 核心引擎..."))
-                        tres = update_trainer_engine_clean(
-                            PROJECT_ROOT / "KohakuMossTrainer",
-                            PROJECT_ROOT,
-                            on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
-                        )
-                        if not tres.get("ok"):
-                            raise RuntimeError(tres.get("error") or "引擎同步失败")
-                        self._enqueue_ui(self.check_trainer_status)
-
-                    if var_upd_app.get():
-                        self._enqueue_ui(lambda: var_prog_stat.set(f"⏳ 正在下载并校验主程序 v{rver}..."))
-
-                        def _prog(got, tot, fname):
-                            pct = int(min(100, got * 100 / tot)) if tot > 0 else 0
-                            mb = got / (1024 ** 2)
-                            self._enqueue_ui(lambda p=pct, m=mb, fn=fname: (pb.configure(value=p), var_prog_stat.set(f"下载 {fn}: {m:.2f} MB ({p}%)")))
-
-                        unpacked = download_and_verify_release_zip(
-                            app_info,
-                            PROJECT_ROOT / "workspace" / "_update_stage",
-                            on_progress=_prog,
-                            on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
-                            cancel_event=cancel_evt,
-                        )
-                        relaunch_cmd = [sys.executable, str((PROJECT_ROOT / "gui_local.py").resolve())]
-                        exe_path = PROJECT_ROOT / "MOSS_LoRA_Trainer.exe"
-                        if exe_path.is_file():
-                            relaunch_cmd = [str(exe_path.resolve())]
-                        ps_script = generate_apply_update_script(
-                            unpacked,
-                            PROJECT_ROOT,
-                            APP_VERSION,
-                            rver,
-                            os.getpid(),
-                            relaunch_cmd=relaunch_cmd,
-                        )
-
-                        def _trigger_restart():
-                            dlg.destroy()
-                            self.save_local_config()
-                            messagebox.showinfo(
-                                "准备切换新版并重启",
-                                f"新版 v{rver} 已验真就绪！点击确定后控制台将自动关闭、切换新版并重启。\n"
-                                "（如果您在 Tab 4 使用免 API 手动上传 .ipynb，建议重启后重新导出一次 Notebook 包。）",
-                            )
-                            subprocess.Popen(
-                                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(ps_script)],
-                                cwd=str(PROJECT_ROOT),
-                                creationflags=NO_WINDOW,
-                                close_fds=True,
-                            )
-                            self.on_closing()
-
-                        self._enqueue_ui(_trigger_restart)
-                        return
-
-                    self._enqueue_ui(lambda: (pb.configure(value=100), var_prog_stat.set("✅ 更新同步完成！"), messagebox.showinfo("更新完成", "已成功同步更新并完成兼容修补！", parent=dlg), dlg.destroy()))
-                except Exception as err:
-                    self._enqueue_ui(lambda e=err: (var_prog_stat.set(f"❌ 更新异常: {e}"), btn_confirm.configure(state=tk.NORMAL), messagebox.showerror("更新失败", str(e), parent=dlg)))
-
-            threading.Thread(target=_install_worker, daemon=True).start()
-
-        btn_confirm = FlatButton(btn_row, text="确认下载并安装", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_on_confirm)
-        btn_confirm.pack(side=tk.RIGHT, padx=(6, 0))
-        FlatButton(btn_row, text="稍后再说", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=lambda: (cancel_evt.set(), dlg.destroy())).pack(side=tk.RIGHT, padx=4)
-        if has_app:
-            FlatButton(btn_row, text="跳过此版本", bg=self.input_bg, fg=self.text_sub, font=(self.font_family, 9), padx=10, pady=5, command=_on_skip).pack(side=tk.LEFT)
-        if app_info.get("html_url"):
-            FlatButton(btn_row, text="🌐 查看 Release", bg=self.input_bg, fg=self.accent_blue, font=(self.font_family, 8), padx=8, pady=5, command=lambda: webbrowser.open(app_info["html_url"])).pack(side=tk.LEFT, padx=(6, 0))
-
-    def open_model_download_dialog(self):
-        """打开一键拉取缺失底模对话框（支持 HF 官方 / hf-mirror 国内镜像断点续传直下到 ./models）。"""
-        dlg = tk.Toplevel(self.root)
-        dlg.title("从 Hugging Face / 国内镜像拉取缺失底模")
-        dlg.geometry("620x400")
-        dlg.configure(bg=self.bg_dark)
-        dlg.transient(self.root)
-        dlg.grab_set()
-        apply_windows_dark_titlebar(dlg)
-
-        wrap = tk.Frame(dlg, bg=self.bg_dark, padx=14, pady=12)
-        wrap.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(wrap, text="⬇️ 勾选需要补齐的底层大模型（支持 .part 断点续传，自动存入 ./models/）：", bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 10, "bold"), anchor="w").pack(fill=tk.X, pady=(0, 8))
-
-        has_t = bool(self.var_transformer_path.get().strip() and Path(self.var_transformer_path.get().strip()).is_file())
-        has_te = bool(self.var_text_encoder_path.get().strip() and Path(self.var_text_encoder_path.get().strip()).is_file())
-        has_v = bool(self.var_vae_path.get().strip() and Path(self.var_vae_path.get().strip()).is_file())
-
-        var_dl_t = tk.BooleanVar(value=not has_t)
-        var_dl_te = tk.BooleanVar(value=not has_te)
-        var_dl_v = tk.BooleanVar(value=not has_v)
-        var_t_key = tk.StringVar(value="heal_int8")
-        var_te_key = tk.StringVar(value="te_int8")
-        var_mirror = tk.StringVar(value="auto")
-
-        grid = tk.Frame(wrap, bg=self.card_bg, padx=10, pady=10)
-        grid.pack(fill=tk.X, pady=(0, 10))
-        grid.columnconfigure(1, weight=1)
-
-        ttk.Checkbutton(grid, text="主模型 Transformer" + (" [已有]" if has_t else " [缺失]"), variable=var_dl_t).grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Combobox(grid, textvariable=var_t_key, values=["heal_int8", "heal_bf16", "base_int8", "base_bf16"], state="readonly", width=26).grid(row=0, column=1, sticky="ew", padx=8)
-
-        ttk.Checkbutton(grid, text="文本编码器 Qwen3.5" + (" [已有]" if has_te else " [缺失]"), variable=var_dl_te).grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(grid, textvariable=var_te_key, values=["te_int8", "te_bf16"], state="readonly", width=26).grid(row=1, column=1, sticky="ew", padx=8)
-
-        ttk.Checkbutton(grid, text="FLUX.2 VAE (~168MB)" + (" [已有]" if has_v else " [缺失]"), variable=var_dl_v).grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Label(grid, text="vae_small (flux2-vae_small.safetensors)").grid(row=2, column=1, sticky="w", padx=8)
-
-        ttk.Label(grid, text="下载线路偏好:").grid(row=3, column=0, sticky="w", pady=(8, 2))
-        ttk.Combobox(grid, textvariable=var_mirror, values=["auto", "hf_mirror", "huggingface"], state="readonly", width=26).grid(row=3, column=1, sticky="ew", padx=8, pady=(8, 2))
-
-        var_stat = tk.StringVar(value="提示：auto 会在有系统代理时直连 HF，否则自动优选国内镜像 hf-mirror.com")
-        tk.Label(wrap, textvariable=var_stat, bg=self.bg_dark, fg=self.accent_yellow, font=(self.font_family, 8), anchor="w").pack(fill=tk.X, pady=(2, 4))
-        pb = ttk.Progressbar(wrap, mode="determinate", maximum=100)
-        pb.pack(fill=tk.X, pady=(0, 10))
-
-        btn_row = tk.Frame(wrap, bg=self.bg_dark)
-        btn_row.pack(fill=tk.X)
-        cancel_evt = threading.Event()
+        hint_lbl.pack(fill=tk.X, pady=(2, 0))
 
         def _start_dl():
-            keys = []
-            if var_dl_t.get():
-                keys.append(var_t_key.get())
-            if var_dl_te.get():
-                keys.append(var_te_key.get())
-            if var_dl_v.get():
-                keys.append("vae_small")
+            selected_pairs = [(slot, vk.get()) for slot, vc, vk in slot_controls if vc.get()]
+            keys = [k for _, k in selected_pairs]
             if not keys:
                 messagebox.showinfo("提示", "请至少勾选一个需要拉取的模型文件。", parent=dlg)
                 return
-            btn_go.configure(state=tk.DISABLED)
+            mirror_mode = var_mirror.get()
+            dlg.destroy()
+
+            cancel_evt = threading.Event()
+            prog = create_download_progress_dialog(
+                self.root,
+                title=f"⬇️ 拉取 {adapter.display_name} 缺失底模",
+                stage=f"正在探测 {len(keys)} 个底模精确大小与断点状态...",
+                detail=f"目标：{PROJECT_ROOT / 'models'} | 线路：{mirror_mode} | 支持隐藏到后台",
+                cancel_event=cancel_evt,
+            )
 
             def _worker():
-                def _prog(got, tot, fn):
-                    pct = int(min(100, got * 100 / tot)) if tot > 0 else 0
-                    mb = got / (1024 ** 2)
-                    tot_mb = tot / (1024 ** 2) if tot > 0 else 0.0
-                    self._enqueue_ui(lambda p=pct, m=mb, tm=tot_mb, f=fn: (pb.configure(value=p), var_stat.set(f"正在下载 {f}: {m:.1f} / {tm:.1f} MB ({p}%)")))
+                def _batch_prog(info: dict):
+                    if not isinstance(info, dict):
+                        return
+                    self._enqueue_ui(
+                        lambda s=info.get("stage"), d=info.get("detail"), g=int(info.get("downloaded", 0) or 0), t=int(info.get("total", 0) or 0), bl=(info.get("byte_label") or "已下载"): prog.set_progress(
+                            g, t, stage=s, detail=d, byte_label=bl
+                        )
+                    )
 
                 res = download_missing_models(
                     keys,
                     target_root=PROJECT_ROOT / "models",
-                    mirror_mode=var_mirror.get(),
-                    on_progress=_prog,
+                    mirror_mode=mirror_mode,
+                    on_batch_progress=_batch_prog,
                     on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
                     cancel_event=cancel_evt,
                 )
 
                 def _done():
+                    prog.close()
                     dl_map = res.get("downloaded") or {}
-                    if dl_map.get("transformer"):
-                        self.var_transformer_path.set(dl_map["transformer"])
-                    if dl_map.get("text_encoder"):
-                        self.var_text_encoder_path.set(dl_map["text_encoder"])
-                    if dl_map.get("vae"):
-                        self.var_vae_path.set(dl_map["vae"])
+                    for slot, item_k in selected_pairs:
+                        dl_p = dl_map.get(slot.slot_key) or dl_map.get(item_k)
+                        if dl_p:
+                            self.get_model_slot_var(slot.config_key, create=True).set(dl_p)
                     self.auto_scan_models(silent=True)
                     self.save_local_config()
+                    if hasattr(self, "refresh_onboarding_checklist"):
+                        self.refresh_onboarding_checklist()
                     if res.get("ok"):
-                        var_stat.set("✅ 所选底模拉取完成并已自动绑定路径！")
-                        messagebox.showinfo("拉取成功", "底模下载完成并已绑定，现在可以直接开始训练！", parent=dlg)
-                        dlg.destroy()
+                        self.monitor.log(f"✅ [底模拉取] {adapter.display_name} 所选底模下载完成并已绑定！\n")
+                        messagebox.showinfo("拉取成功", f"{adapter.display_name} 底模下载完成并已绑定，现在可以直接开始训练！")
                     else:
-                        btn_go.configure(state=tk.NORMAL)
                         err_t = "\n".join(res.get("errors") or [])
-                        var_stat.set(f"⚠️ 未全部完成: {err_t[:80]}")
-                        if not res.get("cancelled"):
-                            messagebox.showwarning("部分未完成", f"下载未全部成功（已保存断点 .part，可重试续传）：\n{err_t}", parent=dlg)
+                        if res.get("cancelled"):
+                            self.monitor.log("🟡 [底模拉取] 用户已取消（已保留 .part 断点，可随时续传）。\n")
+                            messagebox.showinfo("已取消下载", "已安全中止并保留 .part 断点，下次可断点续传。")
+                        else:
+                            log_app_event("ERROR", f"底模拉取未全部完成 ({adapter.display_name}): {err_t}")
+                            messagebox.showwarning("部分未完成", f"下载未全部成功（已保存断点 .part，可重试续传）：\n{err_t}")
 
                 self._enqueue_ui(_done)
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        btn_go = FlatButton(btn_row, text="开始断点下载", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_start_dl)
-        btn_go.pack(side=tk.RIGHT, padx=(6, 0))
-        FlatButton(btn_row, text="取消 / 关闭", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=lambda: (cancel_evt.set(), dlg.destroy())).pack(side=tk.RIGHT)
+        FlatButton(btn_row, text="开始断点下载", bg=self.accent_green, fg=self.on_accent, font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_start_dl).pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_row, text="取消 / 关闭", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=dlg.destroy).pack(side=tk.RIGHT)
 
-    def open_env_selector_dialog(self):
-        """全盘扫描并展示可用 Python / 整合包环境列表供一键切换复用。"""
-        dlg = tk.Toplevel(self.root)
-        dlg.title("全盘检索并切换训练 Python 环境")
-        dlg.geometry("760x420")
-        dlg.configure(bg=self.bg_dark)
-        dlg.transient(self.root)
-        dlg.grab_set()
-        apply_windows_dark_titlebar(dlg)
+        try:
+            dlg.update_idletasks()
+            req_w = max(680, dlg.winfo_reqwidth() + 36, btn_row.winfo_reqwidth() + 48)
+            req_h = max(380, dlg.winfo_reqheight() + 24)
+            sw = max(800, dlg.winfo_screenwidth())
+            sh = max(600, dlg.winfo_screenheight())
+            fw = min(sw - 60, req_w)
+            fh = min(sh - 80, req_h)
+            dlg.minsize(min(sw - 60, 640), min(sh - 80, req_h))
+            dlg.geometry(f"{fw}x{fh}")
+        except Exception:
+            dlg.geometry("680x420")
 
-        wrap = tk.Frame(dlg, bg=self.bg_dark, padx=12, pady=10)
-        wrap.pack(fill=tk.BOTH, expand=True)
-        var_scan_msg = tk.StringVar(value="⏳ 正在全盘扫描 ComfyUI / 秋叶 / StabilityMatrix / Conda / 系统 Python，请稍候...")
-        tk.Label(wrap, textvariable=var_scan_msg, bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 9, "bold"), anchor="w").pack(fill=tk.X, pady=(0, 6))
+    def _trigger_runtime_bootstrap_from_dialog(self, parent_dlg=None, *, engine_id: str = ""):
+        """从诊断报告弹窗一键关闭并直接启动目标引擎隔离 venv 安装（免二次确认）。"""
+        if parent_dlg is not None:
+            try:
+                if parent_dlg.winfo_exists():
+                    parent_dlg.destroy()
+            except Exception:
+                pass
+        self.run_runtime_bootstrap_dialog(auto_mode="install_isolated", target_engine_id=engine_id)
 
-        cols = ("status", "path")
-        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=13)
-        tree.heading("status", text="探测评估（版本 / 加速后端 / 依赖状态）")
-        tree.heading("path", text="Python 绝对路径")
-        tree.column("status", width=410)
-        tree.column("path", width=310)
-        tree.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-
-        def _scan():
-            res = select_best_train_python(
-                saved_train_py=self.var_train_python.get().strip(),
-                saved_comfy_dir=self.var_comfy_dir.get().strip(),
-                trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
-                include_drive_scan=True,
-            )
-            cands = res.get("candidates") or []
-
-            def _fill():
-                tree.delete(*tree.get_children())
-                for c_item in sorted(cands, key=lambda x: x.get("score", 0), reverse=True):
-                    tree.insert("", tk.END, values=(c_item.get("label", ""), c_item.get("path", "")))
-                var_scan_msg.set(f"✅ 扫描完成，共发现 {len(cands)} 个 Python 候选环境（双击或选中后点【采用此环境】）：")
-
-            self._enqueue_ui(_fill)
-
-        threading.Thread(target=_scan, daemon=True).start()
-
-        def _use_selected(_evt=None):
-            sel = tree.selection()
-            if not sel:
-                return
-            vals = tree.item(sel[0], "values")
-            if len(vals) >= 2:
-                self.var_train_python.set(vals[1])
-                self.var_train_env_stat.set(vals[0])
-                self.save_local_config()
-                dlg.destroy()
-
-        tree.bind("<Double-1>", _use_selected)
-        btn_row = tk.Frame(wrap, bg=self.bg_dark)
-        btn_row.pack(fill=tk.X)
-        FlatButton(btn_row, text="采用此环境", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_use_selected).pack(side=tk.RIGHT, padx=(6, 0))
-        FlatButton(btn_row, text="关闭", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=dlg.destroy).pack(side=tk.RIGHT)
-
-    def run_runtime_bootstrap_dialog(self):
-        """提供三种一键环境配置方式：零污染复用整合包 / 包内独立 venv / 纯云端轻量模式。"""
+    def run_runtime_bootstrap_dialog(self, *, auto_mode: str = "", target_engine_id: str = ""):
+        """分引擎一键安装完全物理隔离的独立虚拟环境（支持直通模式与高 DPI 自适应弹窗）。"""
         if self.is_training:
             messagebox.showwarning("训练进行中", "请先停止当前训练后再调整运行环境。")
             return
-        cur_py = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
-        probe = probe_python_runtime(cur_py, trainer_dir=PROJECT_ROOT / "KohakuMossTrainer")
-        gpus = detect_local_gpus()
+        cur_adapter = self._get_active_adapter()
+        target_eng = str(target_engine_id or cur_adapter.engine_id or "kohaku").strip().lower()
+        if target_eng == cur_adapter.engine_id:
+            target_adapter = cur_adapter
+        else:
+            target_adapter = get_adapter("anima" if target_eng == "fizgig" else "moss", target_eng)
+        trainer_dir = target_adapter.get_trainer_dir(PROJECT_ROOT)
+        cur_py = (
+            (self.var_train_python.get().strip() if target_eng == cur_adapter.engine_id else "")
+            or resolve_train_python(
+                "",
+                self.var_comfy_dir.get().strip(),
+                engine_id=target_eng,
+                engine_runtimes=self._engine_runtimes,
+            )
+        )
 
+        def _launch_install(mode: str, *, also_install_toolchains: bool = False, tc_info: dict = None):
+            self.monitor.log(f"\n[环境部署:{target_eng}] 开始执行 {mode}（详细日志实时输出至本面板）...\n")
+            cancel_evt = threading.Event()
+            prog = create_download_progress_dialog(
+                self.root,
+                title=f"⚡ 安装 {target_adapter.display_name} 独立环境",
+                stage="正在初始化环境部署...",
+                detail=f"模式：{mode} | 详情实时同步至右侧日志，也可隐藏到后台",
+                cancel_event=cancel_evt,
+            )
+
+            def _on_prog(info):
+                if not isinstance(info, dict):
+                    return
+                st = info.get("stage")
+                dt = info.get("detail")
+                got = int(info.get("downloaded", 0) or 0)
+                tot = int(info.get("total", 0) or 0)
+                bl = info.get("byte_label") or "已下载/写入"
+                self._enqueue_ui(
+                    lambda s=st, d=dt, g=got, t=tot, b=bl: prog.set_progress(
+                        g, t, stage=s, detail=d, byte_label=b
+                    )
+                )
+
+            def _worker():
+                try:
+                    res = bootstrap_local_runtime(
+                        mode=mode,
+                        target_python=cur_py,
+                        trainer_dir=trainer_dir,
+                        project_root=PROJECT_ROOT,
+                        engine_id=target_eng,
+                        on_log=lambda txt: self._enqueue_ui(lambda t=txt: self.monitor.log(t)),
+                        on_progress=_on_prog,
+                        cancel_event=cancel_evt,
+                    )
+
+                    def _done():
+                        prog.close()
+                        installed_py = str(res.get("train_python") or "").strip()
+                        if installed_py:
+                            if not isinstance(getattr(self, "_engine_runtimes", None), dict):
+                                self._engine_runtimes = {}
+                            self._engine_runtimes.setdefault(target_eng, {})["train_python"] = installed_py
+                        if target_eng == self._get_active_adapter().engine_id:
+                            if installed_py:
+                                self.var_train_python.set(installed_py)
+                            self.var_train_env_stat.set(f"✅ {target_eng} 独立环境就绪 ({res.get('mode')}) -> {installed_py}")
+                            if hasattr(self, "refresh_train_env_status"):
+                                self.refresh_train_env_status()
+                        self.save_local_config()
+                        if hasattr(self, "refresh_onboarding_checklist"):
+                            self.refresh_onboarding_checklist()
+                        extra_note = ""
+                        if also_install_toolchains and mode == "install_isolated":
+                            tc_payload = dict(tc_info or probe_host_system_toolchains())
+                            if tc_payload.get("needs_any"):
+                                tc_res = launch_elevated_toolchain_installer(tc_payload, project_root=PROJECT_ROOT)
+                                if tc_res.get("ok"):
+                                    extra_note = "\n\n已同时拉起系统编译工具链（MSVC / Win11 SDK / CUDA）提权安装窗口，完成后重启软件即可生效。"
+                                else:
+                                    warn_tc = str(tc_res.get("error") or "未启动")
+                                    self.monitor.log(f"⚠️ [工具链补装提示] {warn_tc}\n")
+                                    extra_note = f"\n\n提示：系统编译工具链提权窗口未完成启动（{warn_tc}），不影响基础训练，后续可在硬件诊断报告内再次点击补装。"
+                        messagebox.showinfo(
+                            "配置完成",
+                            f"{target_adapter.display_name} 独立环境部署成功！\n模式：{res.get('mode')}\n解释器：{installed_py}{extra_note}",
+                        )
+
+                    self._enqueue_ui(_done)
+                except Exception as err:
+                    def _err(e=err):
+                        prog.close()
+                        if cancel_evt.is_set() or "取消" in str(e):
+                            self.monitor.log(f"🟡 [环境部署] 已取消（已保留已完成及 .part 断点缓存）：{e}\n")
+                            messagebox.showinfo("已取消（已保存断点）", f"{e}\n\n下次点击【⚡ 一键安装独立环境】将自动接着已下载部分继续安装。")
+                        else:
+                            log_app_event("ERROR", f"环境部署失败 ({target_eng}): {e}")
+                            self.monitor.log(f"❌ [环境部署失败] {e}\n")
+                            messagebox.showerror("部署失败", str(e))
+
+                    self._enqueue_ui(_err)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        if auto_mode in ("install_isolated", "cloud_lightweight"):
+            _launch_install(auto_mode)
+            return
+
+        gpus = detect_local_gpus()
         choice_win = tk.Toplevel(self.root)
-        choice_win.title("包内环境自动配置与零污染依赖补齐")
-        choice_win.geometry("560x280")
+        choice_win.title(f"一键安装 {target_adapter.display_name} 独立隔离环境")
         choice_win.configure(bg=self.bg_dark)
         choice_win.transient(self.root)
         choice_win.grab_set()
@@ -1716,139 +2111,397 @@ class ModernLocalTrainerGUI:
 
         w = tk.Frame(choice_win, bg=self.bg_dark, padx=14, pady=12)
         w.pack(fill=tk.BOTH, expand=True)
-        tk.Label(w, text="⚡ 选择跨机环境自举方案（所有改动仅写入项目目录，绝不破坏他人整合包）：", bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 9, "bold"), wraplength=520, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 8))
 
-        var_m = tk.StringVar(value="reuse_overlay" if probe.get("usable_for_train") else ("install_isolated" if gpus else "cloud_lightweight"))
-        ttk.Radiobutton(w, text=f"零污染复用已有 GPU Python 仅往 runtime/overlay_site 补齐缺包 ({Path(cur_py).name})", variable=var_m, value="reuse_overlay", state=("normal" if probe.get("usable_for_train") else "disabled")).pack(anchor="w", pady=4)
-        ttk.Radiobutton(w, text="全新部署项目包内独立 ./venv（uv 拉取带 Tk Python 3.12 + 匹配驱动 PyTorch）", variable=var_m, value="install_isolated").pack(anchor="w", pady=4)
-        ttk.Radiobutton(w, text="纯云端轻量模式（免下载 3GB PyTorch，仅补齐 Pillow / kaggle / huggingface_hub）", variable=var_m, value="cloud_lightweight").pack(anchor="w", pady=4)
+        btn_f = tk.Frame(w, bg=self.bg_dark)
+        btn_f.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
+
+        tk.Label(
+            w,
+            text=f"⚡ 为 {target_adapter.display_name} 安装独立 Python 隔离环境（不混用外部整合包，不同引擎互相独立）：",
+            bg=self.bg_dark,
+            fg=self.accent_blue,
+            font=(self.font_family, 9, "bold"),
+            wraplength=580,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        default_mode = "install_isolated" if gpus else "cloud_lightweight"
+        var_m = tk.StringVar(value=default_mode)
+        iso_label = (
+            "一键安装 Kohaku 独立环境（./venv 或 runtime/engines/kohaku/venv：Python + 匹配驱动 Torch + 算子）"
+            if target_eng == "kohaku"
+            else "一键安装 Fizgig 独立环境（runtime/engines/fizgig/venv：专版 Torch / Transformers / HQQ / Voluptuous / Triton）"
+        )
+        ttk.Radiobutton(w, text=iso_label, variable=var_m, value="install_isolated").pack(anchor="w", pady=6)
+        ttk.Radiobutton(w, text="纯云端轻量模式（免下载 3GB PyTorch，仅建轻量隔离 venv 并补齐 Pillow / kaggle / huggingface_hub）", variable=var_m, value="cloud_lightweight").pack(anchor="w", pady=6)
+
+        tc_info = probe_host_system_toolchains()
+        var_install_tc = tk.BooleanVar(value=(target_eng == "kohaku" and default_mode == "install_isolated" and bool(tc_info.get("needs_any"))))
+        chk_tc = None
+        if tc_info.get("needs_any"):
+            miss_parts = []
+            if tc_info.get("needs_msvc"):
+                miss_parts.append("MSVC C++")
+            if tc_info.get("needs_win_sdk"):
+                miss_parts.append("Windows SDK")
+            if tc_info.get("needs_cuda_toolkit"):
+                miss_parts.append("CUDA Toolkit")
+            chk_tc = ttk.Checkbutton(
+                w,
+                text=f"同时补装缺失的系统编译工具链（{' / '.join(miss_parts)}，将弹出管理员 UAC，约 数 GB；仅跑云端或基础 Eager 可不勾）",
+                variable=var_install_tc,
+            )
+            chk_tc.pack(anchor="w", pady=(8, 4))
+
+            def _sync_tc_state(*_):
+                if chk_tc is None:
+                    return
+                if var_m.get() == "cloud_lightweight":
+                    var_install_tc.set(False)
+                    chk_tc.configure(state="disabled")
+                else:
+                    chk_tc.configure(state="normal")
+
+            var_m.trace_add("write", _sync_tc_state)
+            _sync_tc_state()
 
         def _go():
             mode = var_m.get()
+            also_tc = bool(var_install_tc.get()) and mode == "install_isolated"
             choice_win.destroy()
-            self.monitor.log(f"\n[环境部署] 开始执行 {mode}（详细日志实时输出至本面板）...\n")
+            _launch_install(mode, also_install_toolchains=also_tc, tc_info=tc_info)
 
-            def _worker():
-                try:
-                    res = bootstrap_local_runtime(
-                        mode=mode,
-                        target_python=cur_py,
-                        trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
-                        project_root=PROJECT_ROOT,
-                        on_log=lambda txt: self._enqueue_ui(lambda t=txt: self.monitor.log(t)),
-                    )
-                    def _done():
-                        if res.get("train_python"):
-                            self.var_train_python.set(res["train_python"])
-                        self.var_train_env_stat.set(f"✅ 包内环境就绪 ({res.get('mode')}) -> {res.get('train_python')}")
-                        self.save_local_config()
-                        messagebox.showinfo("配置完成", f"环境部署成功！\n模式：{res.get('mode')}\n解释器：{res.get('train_python')}")
-
-                    self._enqueue_ui(_done)
-                except Exception as err:
-                    self._enqueue_ui(lambda e=err: (self.monitor.log(f"❌ [环境部署失败] {e}\n"), messagebox.showerror("部署失败", str(e))))
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        btn_f = tk.Frame(w, bg=self.bg_dark)
-        btn_f.pack(fill=tk.X, pady=(16, 0))
-        FlatButton(btn_f, text="立即执行", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_go).pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_f, text="立即执行", bg=self.accent_green, fg=self.on_accent, font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_go).pack(side=tk.RIGHT, padx=(6, 0))
         FlatButton(btn_f, text="取消", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=choice_win.destroy).pack(side=tk.RIGHT)
 
-    def run_hardware_doctor_dialog(self, clear_failures: bool = False):
-        """运行 KohakuMossTrainer 官方 doctor 并展示 MSVC / SDK / nvcc / 算子矩阵体检结果。"""
-        py_exe = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
-        trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
-        res = run_kohakumoss_doctor(py_exe, trainer_dir, clear_failures=clear_failures)
-        if not res.get("ok"):
-            messagebox.showerror("硬件诊断失败", f"未能完成诊断：\n{res.get('error')}")
-            return
-        rep = res.get("report") or {}
+        try:
+            choice_win.update_idletasks()
+            req_w = max(640, choice_win.winfo_reqwidth() + 36, btn_f.winfo_reqwidth() + 48)
+            req_h = max(250, choice_win.winfo_reqheight() + 24)
+            sw = max(800, choice_win.winfo_screenwidth())
+            sh = max(600, choice_win.winfo_screenheight())
+            choice_win.minsize(min(sw - 60, req_w), min(sh - 80, req_h))
+            choice_win.geometry(f"{min(sw - 60, req_w)}x{min(sh - 80, req_h)}")
+        except Exception:
+            choice_win.geometry("660x280")
+
+    def _format_hardware_doctor_report(self, adapter, py_exe: str, rep: dict) -> str:
+        """格式化硬件工具链体检报告，使用清晰分级 Markdown 结构并彻底避免原始字典格式泄露。"""
+        venv_missing = bool(rep.get("venv_missing")) or not str(py_exe or "").strip()
+        eff_py = str(py_exe or rep.get("effective_python") or "").strip()
+        py_desc = f"`{eff_py}`" if (eff_py and not venv_missing) else f"**尚未安装项目隔离 venv**（本次使用系统回退 Python: `{eff_py or sys.executable}`）"
         lines = [
-            f"OS: {rep.get('os')} {rep.get('os_release')} | Python: {rep.get('python')} | PyTorch CUDA: {rep.get('torch_cuda') or 'None'}",
-            f"解释器: {py_exe}",
+            f"# {adapter.display_name} 硬件与工具链体检报告",
+            f"- 操作系统: **{rep.get('os')} {rep.get('os_release')}**  |  Python: `{rep.get('python')}`  |  PyTorch CUDA: `{rep.get('torch_cuda') or 'None'}`",
+            f"- 当前解释器: {py_desc}",
             "",
-            "--- 检测到的显卡设备 ---",
+            "## 检测到的显卡设备",
         ]
-        for d in rep.get("devices") or []:
-            lines.append(f"  GPU[{d.get('index')}]: {d.get('name')} | Arch: {d.get('arch')} | VRAM: {d.get('memory_gib')} GiB | BF16={d.get('bf16')} | FP8={d.get('fp8')}")
-        lines.extend(["", f"--- MSVC C++ 工具链 ---", f"  {rep.get('msvc')}", "", "--- 编译器检测 ---"])
-        for k, v in (rep.get("compilers") or {}).items():
-            lines.append(f"  {k}: {v}")
-        lines.extend(["", "--- 缺失项与修复建议 (missing) ---"])
+        devs = rep.get("devices") or []
+        host_gpus = rep.get("host_gpus") or []
+        if not devs and host_gpus:
+            lines.append("- ⚠️ 当前测试环境尚未安装 CUDA PyTorch，以下为本机物理探测显卡（点击下方【⚡ 一键安装/修复独立环境】后即可满血启用）：")
+            for hg in host_gpus:
+                lines.append(f"  - **GPU[{hg.get('index', 0)}] {hg.get('name')}**  |  架构: `{hg.get('arch', '-')}`  |  显存: `{hg.get('total_gb', '?')} GB`")
+        elif not devs:
+            lines.append("- ⚠️ 未检测到 CUDA / GPU 设备")
+        for d in devs:
+            lines.append(
+                f"- **GPU[{d.get('index')}] {d.get('name')}**  |  架构: `{d.get('arch')}`  |  显存: `{d.get('memory_gib')} GiB`  |  BF16: `{d.get('bf16')}`  |  FP8: `{d.get('fp8')}`"
+            )
+
+        if rep.get("engine") == "fizgig":
+            lines.extend(["", "## Fizgig 核心包版本矩阵"])
+            for pkg, ver in (rep.get("packages") or {}).items():
+                lines.append(f"- `{pkg}`: **{ver or '未安装'}**")
+            lines.extend(["", "## 模型家族驱动模块"])
+            for mod_n, st in (rep.get("families") or {}).items():
+                lines.append(f"- `{mod_n}`: `{st}`")
+        else:
+            msvc_raw = rep.get("msvc") if isinstance(rep.get("msvc"), dict) else {}
+            cl_ok = "✅ 已在 PATH" if msvc_raw.get("cl_on_path") else "⚠️ 未检测到 cl.exe"
+            vs_ok = "✅ 已发现 VS Build Tools" if msvc_raw.get("vswhere_sees_vs") else "⚠️ 未发现 VS Build Tools"
+            vers_txt = ", ".join(str(v) for v in (msvc_raw.get("msvc_versions") or [])) or "无"
+            lines.extend([
+                "",
+                "## MSVC C++ 编译工具链",
+                f"- C++ 编译器 (`cl.exe`): {cl_ok}",
+                f"- Visual Studio 安装器 (`vswhere`): {vs_ok}  |  已发现版本: `{vers_txt}`",
+                "",
+                "## 编译器与加速后端状态",
+            ])
+            for k, v in (rep.get("compilers") or {}).items():
+                lines.append(f"- `{k}`: `{v}`")
+
+        lines.extend(["", "## 缺失项与修复建议"])
         miss = rep.get("missing") or []
         if not miss:
-            lines.append("  ✅ missing: nothing（全部核心算子与编译工具链就绪！）")
+            lines.append("✅ 全部核心算子、依赖库与工具链均已就绪！")
         else:
             for item in miss:
-                lines.append(f"  ⚠️ {item.get('what')}\n     建议修复: {item.get('fix')}")
+                lines.append(f"⚠️ {item.get('what')}\n建议修复: {item.get('fix')}")
+
+        warns = rep.get("warnings") or []
+        if warns:
+            lines.extend(["", "## 兼容性告警"])
+            for w_txt in warns:
+                lines.append(f"- {w_txt}")
+
         bfail = rep.get("backend_failures") or {}
         if bfail:
-            lines.extend(["", "--- 历史失败内核缓存（可点 Tab 3 重新诊断清除） ---"])
+            lines.extend(["", "## 历史失败内核缓存"])
             for k, v in bfail.items():
-                lines.append(f"  • {k}: {v}")
-        show_text_viewer_dialog(self.root, "KohakuMossTrainer 硬件与工具链体检报告 (Doctor)", "\n".join(lines), self.font_family)
+                lines.append(f"- `{k}`: `{v}`")
 
-    def auto_scan_models(self, silent: bool = True):
-        """异步/极速自检本地 ComfyUI 与 models/ 底座权重；三路径均已存在时免全盘扫描，失效路径自动清空重探。"""
-        path_vars = (
-            ("transformer", self.var_transformer_path),
-            ("text_encoder", self.var_text_encoder_path),
-            ("vae", self.var_vae_path),
+        lines.extend(["", "## 💡 实战影响与建议结论"])
+        if not miss and not warns and not venv_missing:
+            lines.append("✅ 当前引擎核心算子与工具链完全就绪，可满血运行本地与云端训练任务。")
+        elif rep.get("engine") == "fizgig":
+            if not miss and not venv_missing:
+                lines.append("✅ Fizgig 独立环境与必需依赖全部就绪，可直接开始 Anima / Krea 2 训练。")
+            else:
+                lines.append("⚠️ 当前 Fizgig 独立环境尚未安装或存在缺失项，请直接点击窗口下方 **⚡ 一键安装/修复独立环境** 按钮全自动部署隔离 venv！")
+        else:
+            miss_blob = "\n".join(str(m.get("what", "")).lower() for m in miss)
+            needs_toolchain = any(k in miss_blob for k in ("msvc", "nvcc", "windows sdk", "tilelang", "triton-windows", "compile@cpu"))
+            if venv_missing:
+                lines.append("⚠️ 当前 Kohaku 尚未配置项目独立 venv，请直接点击窗口下方 **⚡ 一键安装/修复独立环境** 完成部署！")
+            elif needs_toolchain:
+                lines.extend([
+                    "- **重要结论**：你的 Python 独立环境与算子库已安装完整，当前缺失的是 **Windows 系统级 C++/CUDA 编译器工具链**（与 Python 虚拟环境分离）。",
+                    "- **Kaggle 云端双卡 T4 炼丹**：本机 MSVC / CUDA Toolkit / TileLang 缺失 **完全零影响**，可直接云端开炼。",
+                    "- **本机基础 Eager 模式**：关闭 `torch.compile` 与 `INT8` 计算即可直接稳定运行。",
+                    "- **本机开启 Triton / TileLang / torch.compile 低显存加速**：直接点击窗口下方 **⚡ 一键补装编译工具链 (MSVC+CUDA)** 按钮，授权管理员自动安装后重启软件即可！",
+                ])
+            else:
+                lines.append("⚠️ 建议点击窗口下方 **⚡ 一键安装/修复独立环境** 自动修复项目专属独立 venv。")
+
+        return "\n".join(lines)
+
+    def run_hardware_doctor_dialog(self, clear_failures: bool = False, *, sync_for_test: bool = False):
+        """异步按当前激活引擎执行深度硬件与工具链体检（带即时进度窗与一键修复按钮）。"""
+        adapter = self._get_active_adapter()
+        py_exe = self.var_train_python.get().strip() or resolve_train_python(
+            "",
+            self.var_comfy_dir.get().strip(),
+            engine_id=adapter.engine_id,
+            engine_runtimes=getattr(self, "_engine_runtimes", None),
         )
-        for _k, var in path_vars:
-            val = var.get().strip()
-            if val and not Path(val).is_file():
-                var.set("")
+        trainer_dir = adapter.get_trainer_dir(PROJECT_ROOT)
+
+        if sync_for_test:
+            res = run_engine_doctor(adapter.engine_id, py_exe, trainer_dir, clear_failures=clear_failures)
+            if not res.get("ok"):
+                return False, str(res.get("error") or "诊断失败")
+            body = self._format_hardware_doctor_report(adapter, py_exe, res.get("report") or {})
+            return True, body
+
+        if getattr(self, "_diag_busy", False):
+            messagebox.showinfo("正在诊断", "后台已有硬件或环境自检任务正在运行，请稍候片刻...")
+            return False, ""
+
+        self._diag_busy = True
+        t0 = time.monotonic()
+        self.monitor.log(f"\n[硬件诊断] 正在后台运行 {adapter.display_name} 深度体检（含编译器与算子矩阵，通常需 3~15 秒）...\n")
+        _busy_dlg, close_busy = create_busy_progress_dialog(
+            self.root,
+            f"正在执行 {adapter.display_name} 深度硬件诊断",
+            f"🩺 正在体检 {adapter.display_name} 工具链与 GPU 算子矩阵...",
+            "后台运行中（不会卡死界面），检测完成后将自动弹出完整报告。",
+        )
+
+        def _worker():
+            try:
+                res = run_engine_doctor(adapter.engine_id, py_exe, trainer_dir, clear_failures=clear_failures)
+                elapsed = time.monotonic() - t0
+
+                def _finish():
+                    self._diag_busy = False
+                    close_busy()
+                    if not res.get("ok"):
+                        err_t = str(res.get("error") or "未知错误")
+                        log_app_event("ERROR", f"硬件诊断失败 ({adapter.display_name}, {elapsed:.1f}s): {err_t}")
+                        self.monitor.log(f"❌ [硬件诊断失败] ({elapsed:.1f}s): {err_t}\n")
+                        show_error_report_dialog(
+                            self.root,
+                            "硬件诊断失败",
+                            f"未能完成 {adapter.display_name} 硬件与工具链诊断",
+                            err_t,
+                            on_export_bundle=lambda **kw: self.export_diagnostic_bundle_ui(**kw),
+                        )
+                        return
+                    raw_rep = res.get("report") or {}
+                    body = self._format_hardware_doctor_report(adapter, py_exe, raw_rep)
+                    self._last_doctor_result = {
+                        "text": body,
+                        "raw": raw_rep,
+                        "engine_id": adapter.engine_id,
+                        "python": py_exe,
+                    }
+                    try:
+                        export_doctor_report(
+                            body,
+                            raw_rep,
+                            get_logs_dir(PROJECT_ROOT) / "latest_doctor_report.txt",
+                            engine_id=adapter.engine_id,
+                            python_exe=py_exe,
+                            project_root=PROJECT_ROOT,
+                        )
+                    except Exception:
+                        pass
+                    self.monitor.log(f"✅ [硬件诊断完成] {adapter.display_name} 体检完毕（耗时 {elapsed:.1f}s）。\n")
+
+                    extra_btns = [
+                        (
+                            "💾 导出诊断报告",
+                            self.accent_yellow,
+                            lambda d=None: self._export_doctor_report_ui(body, raw_rep, adapter.engine_id, py_exe, parent_dlg=d),
+                        ),
+                    ]
+                    tc_miss = detect_missing_system_toolchains(raw_rep)
+                    if tc_miss.get("needs_any"):
+                        extra_btns.insert(
+                            0,
+                            (
+                                "⚡ 一键补装编译工具链 (MSVC+CUDA)",
+                                self.accent_peach,
+                                self.on_accent,
+                                lambda d=None, tm=tc_miss: self._trigger_toolchain_install_ui(tm, parent_dlg=d),
+                            ),
+                        )
+                    rt_miss = detect_missing_engine_runtime(raw_rep, py_exe, adapter.engine_id, PROJECT_ROOT)
+                    if rt_miss.get("needs_runtime_install"):
+                        extra_btns.insert(
+                            0,
+                            (
+                                "⚡ 一键安装/修复独立环境",
+                                self.accent_green,
+                                self.on_accent,
+                                lambda d=None, eid=adapter.engine_id: self._trigger_runtime_bootstrap_from_dialog(d, engine_id=eid),
+                            ),
+                        )
+
+                    hdr_py = py_exe if (py_exe and not rt_miss.get("venv_missing")) else f"尚未安装项目隔离 venv（回退: {raw_rep.get('effective_python') or '系统 Python'}）"
+                    show_text_viewer_dialog(
+                        self.root,
+                        f"{adapter.display_name} 硬件与工具链体检报告 (Doctor)",
+                        f"解释器：{hdr_py} | 耗时 {elapsed:.1f}s",
+                        self.accent_blue,
+                        body,
+                        size=(840, 600),
+                        extra_buttons=extra_btns,
+                        render_markdown=True,
+                    )
+
+                self._enqueue_ui(_finish)
+            except Exception as err:
+                import traceback as _tb_mod
+
+                err_tb = _tb_mod.format_exc()
+
+                def _on_exc():
+                    self._diag_busy = False
+                    close_busy()
+                    log_app_event("ERROR", f"硬件诊断异常: {err}\n{err_tb}")
+                    show_error_report_dialog(
+                        self.root,
+                        "硬件诊断异常",
+                        f"运行硬件诊断时捕获异常：{err}",
+                        err_tb,
+                        on_export_bundle=lambda **kw: self.export_diagnostic_bundle_ui(**kw),
+                    )
+
+                self._enqueue_ui(_on_exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True, ""
+
+    def refresh_model_scan_summary(self):
+        """同步刷新当前激活引擎的底模槽位状态提示（不触发磁盘扫描，不清空已有路径）。"""
+        adapter = self._get_active_adapter()
+        slots = adapter.get_model_slots()
+        req_pairs = [(s, self.get_model_slot_var(s.config_key, create=True)) for s in slots if s.required]
+        req_total = len(req_pairs)
+        ready_cnt = sum(1 for _s, v in req_pairs if v.get().strip())
+        if hasattr(self, "var_model_scan_stat"):
+            if ready_cnt == req_total and req_total > 0:
+                self.var_model_scan_stat.set(f"✅ 已配置 {adapter.display_name} 全 {req_total} 项必选底模路径")
+            else:
+                missing_labels = [s.slot_key for s, v in req_pairs if not v.get().strip()]
+                self.var_model_scan_stat.set(
+                    f"⚠️ 当前命中 {ready_cnt}/{req_total} 个必选底模（缺失: {', '.join(missing_labels)}），可点击【🔍 自动扫描底模】或【⬇️ 拉取缺失底模】。"
+                )
+        if hasattr(self, "refresh_onboarding_checklist"):
+            self.refresh_onboarding_checklist()
+
+    def auto_scan_models(self, silent: bool = True, prune_missing: bool = True):
+        """按当前激活引擎模型槽位与家族目录检索本地 ComfyUI / models 底座权重；prune_missing=True 时失效路径自动清空重探。"""
+        adapter = self._get_active_adapter()
+        slots = adapter.get_model_slots()
+        slot_pairs = [(s, self.get_model_slot_var(s.config_key, create=True)) for s in slots]
+
+        if prune_missing:
+            for _s, var in slot_pairs:
+                val = var.get().strip()
+                if val and not Path(val).is_file():
+                    var.set("")
 
         cur_comfy = self.var_comfy_dir.get().strip()
-        if cur_comfy and not os.path.exists(cur_comfy):
+        if prune_missing and cur_comfy and not os.path.exists(cur_comfy):
             self.var_comfy_dir.set("")
             cur_comfy = ""
 
-        all_files_ready = all(bool(var.get().strip() and Path(var.get().strip()).is_file()) for _k, var in path_vars)
-        if silent and all_files_ready and cur_comfy:
-            self.var_model_scan_stat.set("✅ 已锁定本地三核心底模（极速复检通过）")
+        req_pairs = [(s, v) for s, v in slot_pairs if s.required]
+        all_req_ready = bool(req_pairs) and all(bool(v.get().strip() and Path(v.get().strip()).is_file()) for _s, v in req_pairs)
+        if silent and all_req_ready and cur_comfy:
+            self.var_model_scan_stat.set(f"✅ 已锁定 {adapter.display_name} 必选底模（极速复检通过）")
             return
 
-        self.var_model_scan_stat.set("⏳ 正在后台检索本地 ComfyUI / models 底模...")
+        self.var_model_scan_stat.set(f"⏳ 正在后台检索 {adapter.display_name} 本地 ComfyUI / models 底模...")
 
         def _scan_worker():
             try:
-                import train_local
-
                 resolved_comfy = cur_comfy or discover_default_comfy_models("")
                 prefer_bf16 = (self.var_base_precision.get() or "").lower() in ("compute", "fp8_compute")
-                found = train_local.probe_local_models(resolved_comfy or None, prefer_bf16_te=prefer_bf16)
+                found = probe_models_for_family(
+                    adapter.model_family,
+                    resolved_comfy or "",
+                    prefer_bf16=prefer_bf16,
+                    project_root=PROJECT_ROOT,
+                )
 
                 def _apply_found():
+                    cur_ad = self._get_active_adapter()
+                    if cur_ad.model_family != adapter.model_family:
+                        return
                     if resolved_comfy and not self.var_comfy_dir.get().strip():
                         self.var_comfy_dir.set(resolved_comfy)
-                    for key, var in path_vars:
-                        if found.get(key) and not var.get().strip():
-                            var.set(str(found[key]))
+                    for s, var in slot_pairs:
+                        hit = found.get(s.slot_key)
+                        if hit and not var.get().strip():
+                            var.set(str(hit))
 
-                    t_ok = bool(self.var_transformer_path.get().strip() or found.get("transformer"))
-                    te_ok = bool(self.var_text_encoder_path.get().strip() or found.get("text_encoder"))
-                    v_ok = bool(self.var_vae_path.get().strip() or found.get("vae"))
-                    ready_cnt = sum((t_ok, te_ok, v_ok))
-                    if ready_cnt == 3:
-                        self.var_model_scan_stat.set("✅ 扫描完成：Transformer / Qwen3.5-9B / FLUX.2 VAE 三核心底模已全部锁定！")
+                    req_total = len(req_pairs)
+                    ready_cnt = sum(1 for _s, v in req_pairs if v.get().strip())
+                    missing_labels = [s.slot_key for s, v in req_pairs if not v.get().strip()]
+                    warn_list = found.get("warnings") or []
+                    warn_hint = f" | ⚠️ {warn_list[0]}" if warn_list else ""
+                    if ready_cnt == req_total and req_total > 0:
+                        self.var_model_scan_stat.set(f"✅ 扫描完成：{adapter.display_name} 全 {req_total} 项必选底模已全部锁定！{warn_hint}")
                     else:
                         self.var_model_scan_stat.set(
-                            f"⚠️ 仅命中 {ready_cnt}/3 个底模文件（Missing: "
-                            f"{'Transformer ' if not t_ok else ''}"
-                            f"{'TextEnc ' if not te_ok else ''}"
-                            f"{'VAE' if not v_ok else ''}），可点击下方浏览手动指定或放入 models/。"
+                            f"⚠️ 仅命中 {ready_cnt}/{req_total} 个必选底模（缺失: {', '.join(missing_labels)}），"
+                            f"可点击下方浏览手动指定或点【⬇️ 拉取缺失底模】。{warn_hint}"
                         )
                     if not silent:
-                        messagebox.showinfo(
-                            "底模扫描结果",
-                            f"扫描状态 ({ready_cnt}/3)：\n"
-                            f"• Transformer: {self.var_transformer_path.get() or found.get('transformer') or '未找到'}\n"
-                            f"• Text Encoder: {self.var_text_encoder_path.get() or found.get('text_encoder') or '未找到'}\n"
-                            f"• VAE: {self.var_vae_path.get() or found.get('vae') or '未找到'}",
-                        )
+                        summary_lines = [f"扫描状态 ({ready_cnt}/{req_total} 必选就绪):"]
+                        for s, var in slot_pairs:
+                            summary_lines.append(f"• {s.label}: {var.get().strip() or '未找到'}")
+                        if warn_list:
+                            summary_lines.extend(["", "⚠️ 注意事项:"] + [f"• {w_item}" for w_item in warn_list])
+                        messagebox.showinfo(f"{adapter.display_name} 底模扫描结果", "\n".join(summary_lines))
+                    if hasattr(self, "refresh_onboarding_checklist"):
+                        self.refresh_onboarding_checklist()
 
                 self._enqueue_ui(_apply_found)
             except Exception as err:
@@ -1860,7 +2513,9 @@ class ModernLocalTrainerGUI:
         name = self.var_lora_name.get().strip() or "my_lora"
         out_root = self.var_output_dir.get().strip() or str((PROJECT_ROOT / "output").resolve())
         dest_dir = Path(out_root) / name
-        self.var_output_preview.set(f"最终归档输出位置：{dest_dir / (name + '-comfy.safetensors')}")
+        eng_id = getattr(self._get_active_adapter(), "engine_id", "kohaku")
+        out_file = (name + ".safetensors") if eng_id == "fizgig" else (name + "-comfy.safetensors")
+        self.var_output_preview.set(f"最终归档输出位置：{dest_dir / out_file}")
 
     def open_lora_output_folder(self):
         name = self.var_lora_name.get().strip() or "my_lora"
@@ -1959,6 +2614,8 @@ class ModernLocalTrainerGUI:
             data_txt = f"[单目录] {cnt} 张图片"
         self.var_quick_status_summary.set(f"📂 当前图集: {data_txt}  |  模式: {mode_txt}")
         self.refresh_cloud_sync_summary()
+        if hasattr(self, "refresh_onboarding_checklist"):
+            self.refresh_onboarding_checklist()
 
     def _apply_subset_panel_visibility(self):
         if not hasattr(self, "single_data_frame") or not hasattr(self, "multi_data_frame"):
@@ -1970,10 +2627,10 @@ class ModernLocalTrainerGUI:
             self.multi_data_frame.pack_forget()
             self.single_data_frame.pack(fill=tk.X, pady=(2, 0), before=self.output_dirs_anchor)
         ds_scroll = getattr(self, "tab_scroll_map", {}).get("dataset")
-        if ds_scroll is None and hasattr(self, "tab_scrolls") and len(self.tab_scrolls) > 1:
-            ds_scroll = self.tab_scrolls[1]
+        if ds_scroll is None and hasattr(self, "tab_scrolls") and "dataset" in getattr(self, "tab_index_map", {}):
+            ds_scroll = self.tab_scrolls[self.tab_index_map["dataset"]]
         if ds_scroll is not None:
-            self.root.after_idle(ds_scroll.refresh_scroll_region)
+            self._schedule_scroll_refresh(ds_scroll)
 
     def toggle_multi_subset_mode(self):
         self._apply_subset_panel_visibility()
@@ -2023,7 +2680,6 @@ class ModernLocalTrainerGUI:
         dlg.configure(bg=self.card_bg)
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("540x305")
         icon_path = PROJECT_ROOT / "assets" / "moss_trainer.ico"
         if icon_path.exists():
             try:
@@ -2039,7 +2695,13 @@ class ModernLocalTrainerGUI:
         v_trig = tk.StringVar(value=str(existing.get("trigger", "")))
         v_en = tk.BooleanVar(value=bool(existing.get("enabled", True)))
 
-        body = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
+        outer = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        btn_row = tk.Frame(outer, bg=self.card_bg)
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
+        body = tk.Frame(outer, bg=self.card_bg)
         body.pack(fill=tk.BOTH, expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -2049,7 +2711,7 @@ class ModernLocalTrainerGUI:
         tk.Label(body, text="本地图集路径:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=1, column=0, sticky="w", pady=4)
         tk.Entry(body, textvariable=v_path, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, font=("Consolas", 8)).grid(row=1, column=1, sticky="ew", padx=(8, 4), pady=4)
         FlatButton(
-            body, text="浏览...", bg=self.accent_blue, fg="#11111b", font=(self.font_family, 8, "bold"), padx=10, pady=2,
+            body, text="浏览...", bg=self.accent_blue, fg=self.on_accent, font=(self.font_family, 8, "bold"), padx=10, pady=2,
             command=lambda: v_path.set(filedialog.askdirectory(title="选择子集图片文件夹") or v_path.get()),
         ).grid(row=1, column=2, pady=4)
 
@@ -2094,10 +2756,17 @@ class ModernLocalTrainerGUI:
             self.save_local_config()
             dlg.destroy()
 
-        btn_row = tk.Frame(body, bg=self.card_bg)
-        btn_row.grid(row=6, column=0, columnspan=3, sticky="e", pady=(8, 0))
-        FlatButton(btn_row, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=4, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        FlatButton(btn_row, text="保存子集", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=14, pady=4, command=_save).pack(side=tk.LEFT)
+        FlatButton(btn_row, text="保存子集", bg=self.accent_green, fg=self.on_accent, font=(self.font_family, 9, "bold"), padx=14, pady=4, command=_save).pack(side=tk.RIGHT, padx=(8, 0))
+        FlatButton(btn_row, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=4, command=dlg.destroy).pack(side=tk.RIGHT)
+
+        try:
+            dlg.update_idletasks()
+            req_w = max(560, dlg.winfo_reqwidth() + 24, btn_row.winfo_reqwidth() + 40)
+            req_h = max(320, dlg.winfo_reqheight() + 20)
+            dlg.minsize(req_w, req_h)
+            dlg.geometry(f"{req_w}x{req_h}")
+        except Exception:
+            dlg.geometry("560x325")
 
     def add_subset_dialog(self):
         self._open_subset_editor_dialog(index=None)
@@ -2149,7 +2818,8 @@ class ModernLocalTrainerGUI:
         messagebox.showinfo("⚖️ 配平完成", "\n".join(summary_lines))
 
     def run_dataset_health_audit(self):
-        """后台运行 train_local.audit_dataset_directories() 并弹出体检报告窗口。"""
+        """后台运行图集健康体检（按激活引擎分流 Kohaku Token-Packing 或 Anima/Fizgig 口径）并弹出报告。"""
+        adapter = self._get_active_adapter()
         if self.var_multi_subset.get():
             targets = [
                 {
@@ -2174,13 +2844,72 @@ class ModernLocalTrainerGUI:
         except Exception:
             res_px = 1024
 
-        self.monitor.log(f"\n[图集体检] 正在扫描 {len(targets)} 个目标目录（分辨率 {res_px}px | MaxTokens {max_tokens}）...\n")
+        self.monitor.log(f"\n[图集体检:{adapter.engine_id}] 正在扫描 {len(targets)} 个目标目录（分辨率 {res_px}px）...\n")
 
         def _worker():
             try:
-                import train_local
+                if adapter.engine_id == "fizgig":
+                    import tempfile as _tmpmod
+                    import train_fizgig_local
 
-                res = train_local.audit_dataset_directories(targets, max_tokens=max_tokens, resolution=res_px)
+                    valid_targets = [t for t in targets if t.get("enabled", True) and str(t.get("path", "")).strip()]
+                    if not valid_targets:
+                        res = {
+                            "level": "error",
+                            "total_images": 0,
+                            "total_captions": 0,
+                            "report_text": "❌ 未填写有效图集目录，请先选择包含图片与标注的文件夹。",
+                        }
+                    else:
+                        with _tmpmod.TemporaryDirectory() as td:
+                            td_p = Path(td)
+                            staged = train_fizgig_local.stage_fizgig_dataset(
+                                [{"name": t["name"], "path": t["path"], "repeats": 1} for t in valid_targets],
+                                td_p / "stage",
+                                td_p / "cache",
+                                trigger_word=self.var_trigger.get().strip(),
+                            )
+                            audit = train_fizgig_local.audit_fizgig_dataset(staged, family=adapter.model_family)
+                        tot_imgs = int(audit.get("total_images", 0))
+                        tot_caps = max(0, tot_imgs - int(audit.get("missing_captions", 0)))
+                        warns = audit.get("warnings") or []
+                        level = "warn" if warns else "ok"
+                        if adapter.model_family == "krea2":
+                            metric_line = (
+                                f"- **MD5 完全重复图**: `{audit.get('duplicate_images', 0)}`  |  "
+                                f"**标签堆砌预警**: `{audit.get('tag_heavy_captions', 0)}`  |  "
+                                f"**否定词预警**: `{audit.get('negation_captions', 0)}`  |  "
+                                f"**超长标注 (>450词)**: `{audit.get('overlong_captions', 0)}`"
+                            )
+                            ok_line = "- ✅ 未发现缺标、重复图或 Krea 2 自然语言规范冲突，可直接开炼！"
+                        else:
+                            metric_line = (
+                                f"- **MD5 完全重复图**: `{audit.get('duplicate_images', 0)}`  |  "
+                                f"**含大量下划线 tag**: `{audit.get('underscore_heavy_captions', 0)}`  |  "
+                                f"**超长标注 (>350词)**: `{audit.get('overlong_captions', 0)}`"
+                            )
+                            ok_line = "- ✅ 未发现缺标、重复图或 Anima 空格分词规范冲突，可直接开炼！"
+                        rep_lines = [
+                            f"# {adapter.display_name} 图集健康体检报告",
+                            f"- **扫描目录数**: `{len(valid_targets)}`  |  **总图片数**: `{tot_imgs}`  |  **有效标注数**: `{tot_caps}`",
+                            metric_line,
+                            "",
+                            "## 优化与风控建议",
+                        ]
+                        if warns:
+                            rep_lines.extend(f"- ⚠️ {w}" for w in warns)
+                        else:
+                            rep_lines.append(ok_line)
+                        res = {
+                            "level": level,
+                            "total_images": tot_imgs,
+                            "total_captions": tot_caps,
+                            "report_text": "\n".join(rep_lines),
+                        }
+                else:
+                    import train_local
+
+                    res = train_local.audit_dataset_directories(targets, max_tokens=max_tokens, resolution=res_px)
                 self._enqueue_ui(lambda r=res: self._on_audit_finished(r))
             except Exception as err:
                 self._enqueue_ui(lambda e=err: messagebox.showerror("图集体检失败", str(e)))
@@ -2207,6 +2936,7 @@ class ModernLocalTrainerGUI:
             color_map.get(level, self.accent_blue),
             report_text,
             size=(760, 520),
+            render_markdown=True,
         )
 
     def browse_existing_lora_file(self):
@@ -2239,6 +2969,28 @@ class ModernLocalTrainerGUI:
             return
 
         try:
+            adapter = self._get_active_adapter()
+            if adapter.engine_id == "fizgig":
+                import train_fizgig_local
+
+                slug = train_fizgig_local.safe_run_slug(lora_name)
+                run_dir = PROJECT_ROOT / "workspace" / "fizgig_runs" / slug
+                if manual_path and Path(manual_path).is_file() and manual_path.lower().endswith(".safetensors"):
+                    self.var_resume_status.set(
+                        f"📦 已选中初始权重: {Path(manual_path).name}\n将作为 {adapter.display_name} 初始 LoRA 权重继续微调。"
+                    )
+                else:
+                    states = train_fizgig_local.list_fizgig_states(run_dir, lora_name, manual_path)
+                    if states:
+                        ep_num, st_dir = states[-1]
+                        self.var_resume_status.set(f"⏩ 已发现 {adapter.display_name} 最新断点: Epoch {ep_num} ({st_dir.name})")
+                    elif manual_path:
+                        self.var_resume_status.set(f"⚠️ 指定路径未检测到 Fizgig 有效断点目录 (需含 training_state.json): {manual_path}")
+                    else:
+                        self.var_resume_status.set(f"⚠️ 未在 workspace/fizgig_runs/{slug}/output/ 找到历史断点，请先训练或手动指定断点目录。")
+                self.update_quick_status_summary()
+                return
+
             import train_local
 
             trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
@@ -2345,25 +3097,46 @@ class ModernLocalTrainerGUI:
 
     def _compute_math_summary(self, target_override: str = None):
         _tc, _eff_key, tok_budget, active_gpus, _badge = self._get_active_compute_meta(target_override)
-        return compute_exposure_summary(
-            multi_subset=bool(self.var_multi_subset.get()),
+        multi = bool(self.var_multi_subset.get())
+        rep = max(1, int(self.var_repeats.get() or 1))
+        ep = max(1, int(self.var_epochs.get() or 1))
+        grad_acc = max(1, int(float(self.var_grad_acc.get() or 1)))
+        mu = float(self.var_timestep_mu.get() or 0.0)
+        est = self._get_active_adapter().estimate_exposure_and_steps(
+            multi_subset=multi,
             subsets=self.subsets,
             data_dir=self.var_data_dir.get().strip(),
-            repeats=max(1, int(self.var_repeats.get() or 1)),
-            epochs=max(1, int(self.var_epochs.get() or 1)),
+            repeats=rep,
+            epochs=ep,
             vram_preset=self.var_vram_preset.get(),
             detected_vram_gb=self.detected_vram_gb,
             resolution=int(self.var_resolution.get() or 1024),
-            grad_acc=max(1, int(float(self.var_grad_acc.get() or 1))),
-            timestep_mu=float(self.var_timestep_mu.get() or 0.0),
+            grad_acc=grad_acc,
+            timestep_mu=mu,
             active_gpus=active_gpus,
             max_tokens_override=tok_budget,
             img_count_override=self._resolve_manual_img_override(),
             algo=self.var_algo.get(),
         )
+        return (
+            bool(est.get("is_multi", multi)),
+            int(est.get("img_count", 0)),
+            int(est.get("factor", rep)),
+            int(est.get("epochs", ep)),
+            int(est.get("total_exposures", 0)),
+            int(est.get("recommended_steps", 1)),
+            int(est.get("eff_batch", max(1, grad_acc))),
+            int(est.get("imgs_per_pack", 1)),
+            int(est.get("grad_acc", grad_acc)),
+            float(est.get("timestep_mu", mu)),
+            int(est.get("divisor", max(1, grad_acc))),
+        )
 
     def _apply_target_save_and_ema(self, target_compute: str, preset_id: str = None) -> list:
-        """按目标算力与推荐步数同步存档间隔与短步数 EMA；切回本机时恢复预设基准值。"""
+        """按目标算力与推荐步数同步存档间隔与短步数 EMA；Fizgig 引擎使用 Epoch 存盘跳过 Kohaku 步级覆盖。"""
+        adapter = self._get_active_adapter()
+        if adapter.engine_id == "fizgig":
+            return []
         notes = []
         if target_compute != "local":
             try:
@@ -2380,7 +3153,7 @@ class ModernLocalTrainerGUI:
         else:
             self.var_save_every.set("100")
             if preset_id:
-                preset = get_preset_by_id(preset_id)
+                preset = self._get_active_adapter().get_preset_by_id(preset_id)
                 base_ema = (preset or {}).get("values", {}).get("ema", ADVANCED_DEFAULTS["ema"])
                 self.var_ema.set(str(base_ema))
         return notes
@@ -2410,7 +3183,7 @@ class ModernLocalTrainerGUI:
 
         active_pid = getattr(self, "_active_preset_id", None)
         if not silent and not from_cloud_tab and active_pid:
-            vals, _notes = resolve_preset_for_target(active_pid, tc)
+            vals, _notes = self._get_active_adapter().resolve_preset_for_target(active_pid, tc)
             if vals:
                 if "grad_acc" in vals:
                     self.var_grad_acc.set(str(vals["grad_acc"]))
@@ -2430,13 +3203,10 @@ class ModernLocalTrainerGUI:
         self.recalculate_math()
         self.refresh_cloud_sync_summary()
         train_scroll = getattr(self, "tab_scroll_map", {}).get("train")
-        if train_scroll is None and hasattr(self, "tab_scrolls") and self.tab_scrolls:
-            train_scroll = self.tab_scrolls[0]
+        if train_scroll is None and hasattr(self, "tab_scrolls") and "train" in getattr(self, "tab_index_map", {}):
+            train_scroll = self.tab_scrolls[self.tab_index_map["train"]]
         if train_scroll is not None:
-            try:
-                self.root.after_idle(train_scroll.refresh_scroll_region)
-            except Exception:
-                pass
+            self._schedule_scroll_refresh(train_scroll)
 
     def on_cloud_accelerator_changed(self):
         """Tab 4 切换云端算力队列时，反向同步 Tab 1 目标算力与数学估算。"""
@@ -2506,8 +3276,13 @@ class ModernLocalTrainerGUI:
                     pass
 
     def preview_cli_command(self):
-        """校验当前全部面板参数并弹窗预览对应的完整 train_local.py 启动命令（支持一键复制）。"""
-        cleaned, err_msg = validate_training_params(self._collect_raw_params())
+        """校验当前全部面板参数并弹窗预览对应的完整本地训练 CLI 启动命令（支持一键复制）。"""
+        adapter = self._get_active_adapter()
+        cleaned, err_msg = validate_engine_params(
+            self._collect_raw_params(),
+            model_family=adapter.model_family,
+            engine_id=adapter.engine_id,
+        )
         if err_msg:
             messagebox.showerror("参数格式错误", err_msg)
             return None
@@ -2518,7 +3293,22 @@ class ModernLocalTrainerGUI:
             safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", cleaned["lora_name"])
             subsets_manifest_path = (PROJECT_ROOT / "workspace" / f"{safe_name}_subsets.json").resolve()
 
-        cmd = build_train_command(cleaned, mode_code, subsets_manifest_path)
+        train_py = self.var_train_python.get().strip() or resolve_train_python(
+            "",
+            self.var_comfy_dir.get().strip(),
+            engine_id=adapter.engine_id,
+            engine_runtimes=getattr(self, "_engine_runtimes", None),
+        )
+        gpu_idx = self._extract_gpu_device_id(self.var_gpu_device.get())
+        cmd = build_engine_train_command(
+            cleaned,
+            mode_code,
+            subsets_manifest_path,
+            train_python=train_py,
+            gpu_device=gpu_idx,
+            model_family=adapter.model_family,
+            engine_id=adapter.engine_id,
+        )
         formatted = (
             "# 单行直接复制运行命令：\n"
             f"{subprocess.list2cmdline(cmd)}\n\n"
@@ -2534,6 +3324,7 @@ class ModernLocalTrainerGUI:
             formatted,
             size=(780, 520),
             copy_button=True,
+            render_markdown=False,
         )
 
     def align_steps_by_formula(self, silent: bool = False):
@@ -2584,36 +3375,177 @@ class ModernLocalTrainerGUI:
             f"文件来源：{rel_path}",
             self.accent_blue,
             body,
-            size=(800, 580),
+            size=(820, 600),
+            render_markdown=True,
         )
 
-    def run_quick_env_diagnostics(self):
-        """检查 Python 解释器、PyTorch / CUDA 版本、GPU 显存、核心引擎及底模状态并打印至右侧控制台。"""
-        from core.config_store import resolve_cli_python
+    def _build_engine_diagnostic_section(self, eng_id: str) -> str:
+        """构建单一引擎的独立运行环境、源码完整度与适用底模就绪自检段落。"""
+        eng = "fizgig" if str(eng_id or "").strip().lower() == "fizgig" else "kohaku"
+        adapter = self._get_active_adapter()
+        comfy_dir = self.var_comfy_dir.get().strip() if hasattr(self, "var_comfy_dir") else ""
 
-        py_exe = resolve_cli_python()
-        gpu_text, vram_gb = probe_gpu_quick()
-        trainer_ok = is_trainer_ready(PROJECT_ROOT / "KohakuMossTrainer")
-        torch_info = "未知"
-        try:
-            import torch
+        if eng == "kohaku":
+            tdir = PROJECT_ROOT / "KohakuMossTrainer"
+            eng_ready = is_trainer_ready(tdir)
+            eng_title = "KohakuMossTrainer (MOSS-Image 5B)"
+            eng_ver_txt = "✅ 引擎源码完整" if eng_ready else "❌ 引擎缺失（请到【📦 底模与框架】一键同步）"
+            target_families = ("moss",)
+        else:
+            tdir = PROJECT_ROOT / "Fizgig"
+            eng_ready = is_fizgig_ready(tdir)
+            fver = get_local_fizgig_version(tdir) if eng_ready else ""
+            eng_title = "Fizgig (Anima 2B / Krea 2 12.9B 全生态)"
+            eng_ver_txt = f"✅ 引擎源码就绪 (v{fver or 'unknown'})" if eng_ready else "❌ 引擎缺失（可本地拷贝或 GitHub 拉取）"
+            target_families = ("anima", "krea2")
 
-            cuda_ver = getattr(torch.version, "cuda", None) or "CPU-Only"
-            torch_info = f"PyTorch {torch.__version__} (CUDA {cuda_ver})"
-        except Exception as err:
-            torch_info = f"未检测到或导入异常 ({err})"
-
-        report = (
-            f"\n==================== 🩺 本机运行环境自检报告 (v{APP_VERSION}) ====================\n"
-            f"• Python 执行器: {py_exe}\n"
-            f"• PyTorch 运行库: {torch_info}\n"
-            f"• GPU 算力探测: {gpu_text} (可用显存基线 {vram_gb:.1f} GB)\n"
-            f"• 核心引擎就绪: {'✅ KohakuMossTrainer 正常' if trainer_ok else '❌ 引擎缺失（请到 Tab 3 一键同步）'}\n"
-            f"• 底模锁状态:   {self.var_model_scan_stat.get()}\n"
-            f"================================================================================\n"
+        saved_py = ""
+        if adapter.engine_id == eng and hasattr(self, "var_train_python"):
+            saved_py = self.var_train_python.get().strip()
+        py_exe = resolve_train_python(
+            saved_py,
+            comfy_dir,
+            engine_id=eng,
+            engine_runtimes=getattr(self, "_engine_runtimes", None),
         )
-        self.monitor.log(report)
-        messagebox.showinfo("本机环境自检完成", report.strip())
+        if py_exe and Path(py_exe).is_file():
+            info = probe_python_runtime(py_exe, source=f"{eng}自检", trainer_dir=tdir, engine_id=eng)
+            py_summary = (
+                f"{info.get('label', py_exe)}\n"
+                f"  • 解释器路径: {py_exe}\n"
+                f"  • Torch={info.get('torch_version') or '-'} (CUDA {info.get('torch_cuda') or 'None'}) | "
+                f"Transformers={info.get('transformers_version') or '-'} | Triton={info.get('triton_version') or '-'}"
+            )
+            notes = info.get("engine_compat_notes") or []
+            if notes:
+                py_summary += "\n  • 兼容性提醒: " + "; ".join(notes)
+            miss = info.get("missing_deps") or []
+            if miss:
+                py_summary += f"\n  • 缺少依赖 ({len(miss)}): {', '.join(miss)}"
+        else:
+            py_summary = f"⚠️ 未绑定/未找到 {eng} 专属独立 Python 环境（请在 Tab 1 或 Tab 4 扫描或一键部署）"
+
+        model_lines = []
+        for fam in target_families:
+            fam_models = probe_models_for_family(
+                fam,
+                comfy_dir,
+                project_root=PROJECT_ROOT,
+                include_drive_scan=False,
+            )
+            t_hit = Path(fam_models["transformer"]).name if fam_models.get("transformer") else "缺失"
+            te_hit = Path(fam_models["text_encoder"]).name if fam_models.get("text_encoder") else "缺失"
+            v_hit = Path(fam_models["vae"]).name if fam_models.get("vae") else "缺失"
+            model_lines.append(f"  • [{fam}] DiT={t_hit} | TE={te_hit} | VAE={v_hit}")
+            for w in fam_models.get("warnings") or []:
+                model_lines.append(f"    ⚠️ {w}")
+
+        return (
+            f"【{eng_title}】\n"
+            f"  • 引擎源码 ({tdir.name}): {eng_ver_txt}\n"
+            f"  • 运行环境: {py_summary}\n"
+            + "\n".join(model_lines)
+        )
+
+    def run_quick_env_diagnostics(self, target_engine: str = "active", *, sync_for_test: bool = False):
+        """分引擎异步自检（支持 'kohaku' / 'fizgig' / 'all' / 'active'），输出至日志并用可滚动视窗展示。"""
+        adapter = self._get_active_adapter()
+        mode = str(target_engine or "active").strip().lower()
+        if mode == "active":
+            engines = [adapter.engine_id]
+        elif mode == "all":
+            engines = ["kohaku", "fizgig"]
+        elif mode in ("kohaku", "fizgig"):
+            engines = [mode]
+        else:
+            engines = [adapter.engine_id]
+
+        def _collect_report() -> str:
+            gpu_text, vram_gb = probe_gpu_quick()
+            header = (
+                f"==================== 🩺 分引擎环境自检报告 ({APP_NAME} v{APP_VERSION}) ====================\n"
+                f"• 硬件探测: {gpu_text} (显存基线 {vram_gb:.1f} GB)\n"
+                f"• 自检范围: {', '.join(engines)} （两套引擎物理隔离运行）\n"
+            )
+            sections = [self._build_engine_diagnostic_section(eid) for eid in engines]
+            footer = "================================================================================"
+            return header + "\n" + "\n\n".join(sections) + "\n" + footer + "\n"
+
+        if sync_for_test:
+            full_report = _collect_report()
+            self.monitor.log("\n" + full_report)
+            return full_report
+
+        if getattr(self, "_diag_busy", False):
+            messagebox.showinfo("正在自检", "后台已有环境或硬件自检任务正在运行，请稍候片刻...")
+            return ""
+
+        self._diag_busy = True
+        t0 = time.monotonic()
+        scope_lbl = "双引擎对比" if len(engines) > 1 else engines[0]
+        self.monitor.log(f"\n[环境自检] 正在后台运行 {', '.join(engines)} 独立自检，请稍候...\n")
+        _busy_dlg, close_busy = create_busy_progress_dialog(
+            self.root,
+            f"正在自检 ({scope_lbl})",
+            f"🩺 正在后台探测 {', '.join(engines)} 隔离环境与底模状态...",
+            "界面保持响应，完成探测后将自动弹出详细报告。",
+        )
+
+        def _worker():
+            try:
+                full_report = _collect_report()
+                elapsed = time.monotonic() - t0
+
+                def _show():
+                    self._diag_busy = False
+                    close_busy()
+                    self.monitor.log(full_report)
+                    missing_eids = [
+                        eid
+                        for eid in engines
+                        if not is_project_isolated_python(
+                            resolve_train_python(
+                                (self.var_train_python.get().strip() if adapter.engine_id == eid else ""),
+                                self.var_comfy_dir.get().strip(),
+                                engine_id=eid,
+                                engine_runtimes=getattr(self, "_engine_runtimes", None),
+                            ),
+                            PROJECT_ROOT,
+                            require_exists=True,
+                        )
+                    ]
+                    extra_btns = []
+                    if missing_eids:
+                        first_miss = missing_eids[0]
+                        extra_btns.append(
+                            (
+                                f"⚡ 一键安装 {first_miss} 独立环境",
+                                self.accent_green,
+                                self.on_accent,
+                                lambda d=None, eid=first_miss: self._trigger_runtime_bootstrap_from_dialog(d, engine_id=eid),
+                            )
+                        )
+                    show_text_viewer_dialog(
+                        self.root,
+                        f"🩺 环境自检报告 ({scope_lbl})",
+                        f"覆盖引擎：{', '.join(engines)} | 环境彼此物理隔离 | 耗时 {elapsed:.1f}s",
+                        self.accent_green,
+                        full_report,
+                        size=(800, 560),
+                        extra_buttons=extra_btns,
+                    )
+
+                self._enqueue_ui(_show)
+            except Exception as err:
+                def _on_err():
+                    self._diag_busy = False
+                    close_busy()
+                    messagebox.showerror("自检失败", f"环境自检发生异常：\n{err}")
+
+                self._enqueue_ui(_on_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return ""
 
     # ==================== Kaggle 云端 API 一键遥控方法区 ====================
     def _cloud_source(self) -> str:
@@ -2775,7 +3707,10 @@ class ModernLocalTrainerGUI:
 
     def _cloud_opts(self) -> dict:
         src = self._cloud_source()
+        adapter = self._get_active_adapter()
         opts = {
+            "engine": adapter.engine_id,
+            "model_family": adapter.model_family,
             "accelerator": self.var_kaggle_accelerator.get().strip() or "NvidiaTeslaT4",
             "variant": self.var_kaggle_variant.get().strip() or "heal",
             "base_quant": self.var_kaggle_base_quant.get().strip() or "auto",
@@ -2863,13 +3798,10 @@ class ModernLocalTrainerGUI:
         self._sync_cloud_source_buttons()
         self.refresh_cloud_sync_summary()
         cloud_scroll = getattr(self, "tab_scroll_map", {}).get("cloud")
-        if cloud_scroll is None and hasattr(self, "tab_scrolls") and len(self.tab_scrolls) > 3:
-            cloud_scroll = self.tab_scrolls[3]
+        if cloud_scroll is None and hasattr(self, "tab_scrolls") and "cloud" in getattr(self, "tab_index_map", {}):
+            cloud_scroll = self.tab_scrolls[self.tab_index_map["cloud"]]
         if cloud_scroll is not None:
-            try:
-                self.root.after_idle(cloud_scroll.refresh_scroll_region)
-            except Exception:
-                pass
+            self._schedule_scroll_refresh(cloud_scroll)
 
     def _set_cloud_busy(self, busy: bool, task_kind: str = ""):
         self._cloud_busy = busy
@@ -3112,18 +4044,29 @@ class ModernLocalTrainerGUI:
             else:
                 ds_txt = f"📦 Kaggle私有 ({base_ds})"
             acc_val = self.var_kaggle_accelerator.get().strip()
-            acc_map = {"NvidiaTeslaT4": "双卡 T4 DDP", "default_gpu": "单卡 GPU", "NvidiaTeslaP100": "兼容队列"}
-            acc_txt = acc_map.get(acc_val, "双卡 T4 DDP")
-            sim_tc = "kaggle_t4x2" if acc_val == "NvidiaTeslaT4" else "kaggle_t4x1"
-            _, _, _, _, _, _, cloud_batch, _, _, _, _ = self._compute_math_summary(target_override=sim_tc)
-            dora_txt = "+DoRA" if self.var_dora.get() else ""
+            adapter = self._get_active_adapter()
             guard_min = self._parse_max_run_minutes()
             guard_txt = f"{guard_min}m存盘" if guard_min > 0 else "无时限"
-            self.var_cloud_sync_summary.set(
-                f"🔄 将同步推送：[{lora_name}] | {ds_txt} | {self.var_steps.get().strip()}步 | "
-                f"{self.var_algo.get().upper()}{dora_txt} R{self.var_rank.get().strip()} LR={self.var_lr.get().strip()} @ {self.var_resolution.get()}px "
-                f"| 云端 {acc_txt} ({cloud_batch}张/步) / {self.var_kaggle_variant.get().upper()} / {guard_txt}"
-            )
+            if adapter.engine_id == "fizgig":
+                acc_map = {"NvidiaTeslaT4": "双卡 T4 Training Share", "default_gpu": "单卡 GPU", "NvidiaTeslaP100": "单卡兼容"}
+                acc_txt = acc_map.get(acc_val, "双卡 T4 Training Share")
+                prec_val = (self.var_precision.get().strip() if hasattr(self, "var_precision") else "") or ("bf16" if adapter.model_family == "anima" else "nf4")
+                self.var_cloud_sync_summary.set(
+                    f"🔄 将同步推送：[{lora_name}] | 引擎 Fizgig/{adapter.model_family} | {ds_txt} | "
+                    f"{self.var_epochs.get().strip()} Epoch | {self.var_algo.get().upper()} R{self.var_rank.get().strip()} "
+                    f"LR={self.var_lr.get().strip()} @ {self.var_resolution.get()}px ({prec_val}) | 云端 {acc_txt} / {guard_txt}"
+                )
+            else:
+                acc_map = {"NvidiaTeslaT4": "双卡 T4 DDP", "default_gpu": "单卡 GPU", "NvidiaTeslaP100": "兼容队列"}
+                acc_txt = acc_map.get(acc_val, "双卡 T4 DDP")
+                sim_tc = "kaggle_t4x2" if acc_val == "NvidiaTeslaT4" else "kaggle_t4x1"
+                _, _, _, _, _, _, cloud_batch, _, _, _, _ = self._compute_math_summary(target_override=sim_tc)
+                dora_txt = "+DoRA" if self.var_dora.get() else ""
+                self.var_cloud_sync_summary.set(
+                    f"🔄 将同步推送：[{lora_name}] | {ds_txt} | {self.var_steps.get().strip()}步 | "
+                    f"{self.var_algo.get().upper()}{dora_txt} R{self.var_rank.get().strip()} LR={self.var_lr.get().strip()} @ {self.var_resolution.get()}px "
+                    f"| 云端 {acc_txt} ({cloud_batch}张/步) / {self.var_kaggle_variant.get().upper()} / {guard_txt}"
+                )
         except Exception:
             pass
 
@@ -3217,14 +4160,47 @@ class ModernLocalTrainerGUI:
         self._run_cloud_worker("⏳ 正在检测 Kaggle API 连通性...", _worker)
 
     def install_kaggle_cli_ui(self):
+        cancel_evt = threading.Event()
+        prog = create_download_progress_dialog(
+            self.root,
+            title="⬇️ 安装官方 Kaggle CLI",
+            stage="正在通过 .part 断点预缓存并安装 kaggle CLI...",
+            detail="支持精确大小展示、断点续传、取消或隐藏到后台",
+            cancel_event=cancel_evt,
+        )
+
         def _worker():
-            ok, msg = install_kaggle_cli(on_log=lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt)))
-            self._enqueue_ui(self.refresh_kaggle_env_status)
-            self._enqueue_ui(lambda m=msg: self.monitor.log(f"[Kaggle CLI] {m}\n"))
-            if ok:
-                self._enqueue_ui(lambda m=msg: messagebox.showinfo("安装成功", m))
-            else:
-                self._enqueue_ui(lambda m=msg: messagebox.showerror("安装失败", m))
+            def _on_prog(info):
+                if isinstance(info, dict):
+                    self._enqueue_ui(
+                        lambda s=info.get("stage"), d=info.get("detail"), g=int(info.get("downloaded", 0) or 0), t=int(info.get("total", 0) or 0), bl=(info.get("byte_label") or "已下载"): prog.set_progress(
+                            g, t, stage=s, detail=d, byte_label=bl
+                        )
+                    )
+
+            def _on_log(s: str):
+                def _ui(txt=s):
+                    self.monitor.log(txt)
+                    line = txt.strip()
+                    if line:
+                        prog.set_detail(line)
+
+                self._enqueue_ui(_ui)
+
+            try:
+                ok, msg = install_kaggle_cli(on_log=_on_log, on_progress=_on_prog, cancel_event=cancel_evt)
+                self._enqueue_ui(self.refresh_kaggle_env_status)
+                self._enqueue_ui(lambda m=msg: self.monitor.log(f"[Kaggle CLI] {m}\n"))
+                self._enqueue_ui(prog.close)
+                if ok:
+                    self._enqueue_ui(lambda m=msg: messagebox.showinfo("安装成功", m))
+                elif cancel_evt.is_set():
+                    self._enqueue_ui(lambda m=msg: messagebox.showinfo("已取消安装", m))
+                else:
+                    self._enqueue_ui(lambda m=msg: messagebox.showerror("安装失败", m))
+            except Exception as err:
+                self._enqueue_ui(prog.close)
+                self._enqueue_ui(lambda e=err: messagebox.showerror("安装失败", str(e)))
 
         self._run_cloud_worker("⏳ 正在安装官方 Kaggle CLI...", _worker)
 
@@ -3463,7 +4439,9 @@ class ModernLocalTrainerGUI:
         self._run_cloud_worker(f"⏳ 正在打包并上传图集 {ds_id}...", _worker, task_kind="upload")
 
     def _confirm_cloud_batch_sanity(self, cleaned: dict, cloud_opts: dict) -> bool:
-        """推送/导出至 Kaggle 双卡 T4 DDP 前拦截潜在过曝配置，提供一键双卡重算或强推选择。"""
+        """推送/导出至 Kaggle 双卡 T4 DDP 前拦截潜在过曝配置；Fizgig 引擎使用 Epoch Training Share 直接放行。"""
+        if str(cloud_opts.get("engine") or self._get_active_adapter().engine_id).strip().lower() == "fizgig":
+            return True
         if (cloud_opts.get("accelerator") or "NvidiaTeslaT4").strip() != "NvidiaTeslaT4":
             return True
 
@@ -3599,7 +4577,8 @@ class ModernLocalTrainerGUI:
             return
         username, ds_slug, kn_slug, ds_id, _kn_id = ident
         raw_params = self._collect_raw_params()
-        cleaned, err_msg = validate_training_params(raw_params)
+        adapter = self._get_active_adapter()
+        cleaned, err_msg = validate_engine_params(raw_params, adapter.model_family, adapter.engine_id)
         if err_msg:
             messagebox.showerror("参数格式错误", err_msg)
             return
@@ -3691,7 +4670,8 @@ class ModernLocalTrainerGUI:
             return None
         username, ds_slug, kn_slug, ds_id, kn_id = ident
         raw_params = self._collect_raw_params()
-        cleaned, err_msg = validate_training_params(raw_params)
+        adapter = self._get_active_adapter()
+        cleaned, err_msg = validate_engine_params(raw_params, adapter.model_family, adapter.engine_id)
         if err_msg:
             messagebox.showerror("参数格式错误", err_msg)
             return None
@@ -4137,45 +5117,77 @@ class ModernLocalTrainerGUI:
             pull_scope = "comfy"
         scope_label = {"comfy": "仅最终 ComfyUI 成品", "all_exports": "全部导出权重", "full": "完整原始输出"}.get(pull_scope, pull_scope)
         self.save_local_config()
+        prog = create_download_progress_dialog(
+            self.root,
+            title=f"⬇️ 拉回云端成品 ({lora_name})",
+            stage=f"正在按需拉取 {kn_id} ({scope_label})...",
+            detail="请稍候，详细传输进度同步输出至右侧日志",
+            on_cancel=self.cancel_cloud_operation,
+        )
 
         def _worker():
-            log_cb = lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt))
-            res = pull_and_extract_kaggle_outputs(
-                kn_id,
-                lora_name=lora_name,
-                output_dir=output_dir,
-                comfy_models_dir=comfy_dir,
-                copy_to_comfy=copy_comfy,
-                cli_info=self._kaggle_cli_info,
-                on_log=log_cb,
-                pull_scope=pull_scope,
-                cancel_event=self._cloud_cancel_event,
-                on_proc=self._register_cloud_proc,
-            )
-            if res.get("cancelled") or self._is_cloud_cancelled():
-                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已强制中止拉回云端权重"))
-                return
-            if not res.get("ok"):
-                err = res.get("error", "拉回失败，请先点击【刷新云端状态】确认云端任务是否显示 COMPLETE。")
-                self._enqueue_ui(lambda m=err: self.var_cloud_job_status.set("🔴 拉回云端产物失败"))
-                self._enqueue_ui(lambda m=err: messagebox.showerror("拉回产物失败", m))
-                return
+            try:
+                def _log_cb(s: str):
+                    def _ui(txt=s):
+                        self.monitor.log(txt)
+                        line = txt.strip()
+                        if line:
+                            prog.set_detail(line)
 
-            def _on_ok():
-                warn_line = f"\n\n{res['partial_warning']}" if res.get("partial_warning") else ""
-                status_prefix = "🟡 已恢复拉回" if res.get("partial_warning") else "🟢 已成功拉回"
-                self.var_cloud_job_status.set(f"{status_prefix} {len(res['safetensors'])} 个权重 [{scope_label}] 至 {res['output_dir']}")
-                if res.get("metrics_path"):
-                    self.monitor.load_metrics_from_path(Path(res["metrics_path"]), label=f"云端 {lora_name}", silent=False)
-                comfy_note = f"\n已自动同步 ComfyUI loras：{len(res['comfy_synced'])} 个文件" if res["comfy_synced"] else ""
-                messagebox.showinfo(
-                    "🎉 云端成品拉回成功！",
-                    f"已完成按需拉取（{scope_label}）并归档至：\n{res['output_dir']}\n\n"
-                    f"权重文件数：{len(res['safetensors'])} 个{comfy_note}\n"
-                    f"{'已同步在右侧绘出云端 Loss 收敛曲线！' if res.get('metrics_path') else ''}{warn_line}",
+                    self._enqueue_ui(_ui)
+
+                def _pull_prog(info: dict):
+                    if isinstance(info, dict):
+                        self._enqueue_ui(
+                            lambda s=info.get("stage"), d=info.get("detail"), g=int(info.get("downloaded", 0) or 0), t=int(info.get("total", 0) or 0), bl=(info.get("byte_label") or "已拉回"): prog.set_progress(
+                                g, t, stage=s, detail=d, byte_label=bl
+                            )
+                        )
+
+                res = pull_and_extract_kaggle_outputs(
+                    kn_id,
+                    lora_name=lora_name,
+                    output_dir=output_dir,
+                    comfy_models_dir=comfy_dir,
+                    copy_to_comfy=copy_comfy,
+                    cli_info=self._kaggle_cli_info,
+                    on_log=_log_cb,
+                    on_progress=_pull_prog,
+                    pull_scope=pull_scope,
+                    cancel_event=self._cloud_cancel_event,
+                    on_proc=self._register_cloud_proc,
                 )
+                if res.get("cancelled") or self._is_cloud_cancelled():
+                    msg_cancel = (
+                        "🟡 已中止拉回云端权重（已保留 .part 断点，下次可续传）"
+                        if res.get("resumable")
+                        else "🟡 已强制中止拉回云端权重"
+                    )
+                    self._enqueue_ui(lambda m=msg_cancel: self.var_cloud_job_status.set(m))
+                    return
+                if not res.get("ok"):
+                    err = res.get("error", "拉回失败，请先点击【刷新云端状态】确认云端任务是否显示 COMPLETE。")
+                    self._enqueue_ui(lambda m=err: self.var_cloud_job_status.set("🔴 拉回云端产物失败"))
+                    self._enqueue_ui(lambda m=err: messagebox.showerror("拉回产物失败", m))
+                    return
 
-            self._enqueue_ui(_on_ok)
+                def _on_ok():
+                    warn_line = f"\n\n{res['partial_warning']}" if res.get("partial_warning") else ""
+                    status_prefix = "🟡 已恢复拉回" if res.get("partial_warning") else "🟢 已成功拉回"
+                    self.var_cloud_job_status.set(f"{status_prefix} {len(res['safetensors'])} 个权重 [{scope_label}] 至 {res['output_dir']}")
+                    if res.get("metrics_path"):
+                        self.monitor.load_metrics_from_path(Path(res["metrics_path"]), label=f"云端 {lora_name}", silent=False)
+                    comfy_note = f"\n已自动同步 ComfyUI loras：{len(res['comfy_synced'])} 个文件" if res["comfy_synced"] else ""
+                    messagebox.showinfo(
+                        "🎉 云端成品拉回成功！",
+                        f"已完成按需拉取（{scope_label}）并归档至：\n{res['output_dir']}\n\n"
+                        f"权重文件数：{len(res['safetensors'])} 个{comfy_note}\n"
+                        f"{'已同步在右侧绘出云端 Loss 收敛曲线！' if res.get('metrics_path') else ''}{warn_line}",
+                    )
+
+                self._enqueue_ui(_on_ok)
+            finally:
+                self._enqueue_ui(prog.close)
 
         self._run_cloud_worker(f"⏳ 正在按需拉回并解压 {kn_id} ({scope_label})...", _worker, task_kind="pull")
 
@@ -4206,7 +5218,8 @@ class ModernLocalTrainerGUI:
             return
 
         raw_params = self._collect_raw_params()
-        cleaned, err_msg = validate_training_params(raw_params)
+        adapter = self._get_active_adapter()
+        cleaned, err_msg = validate_engine_params(raw_params, adapter.model_family, adapter.engine_id)
         if err_msg:
             messagebox.showerror("参数格式错误", err_msg)
             return
@@ -4258,19 +5271,19 @@ class ModernLocalTrainerGUI:
             enabled_subs = [s for s in self.subsets if s.get("enabled", True)]
             if not enabled_subs:
                 messagebox.showwarning("未启用子集", "多子集模式下至少需要启用 1 个包含有效图片的子集！")
-                self.select_tab(1)
+                self.select_tab("dataset")
                 return False
             for sub in enabled_subs:
                 if not Path(sub.get("path", "")).is_dir() or count_images_in_dir(sub.get("path", "")) == 0:
                     messagebox.showwarning("子集无图片", f"子集 [{sub.get('name', '')}] 目录无效或无图片，请前往【📂 数据与续炼】修正！")
-                    self.select_tab(1)
+                    self.select_tab("dataset")
                     return False
             return True
 
         d_dir = self.var_data_dir.get().strip()
         if not Path(d_dir).exists() or count_images_in_dir(d_dir) == 0:
             messagebox.showwarning("图集为空", f"目录 {d_dir} 中未找到图片（支持 jpg/png/webp/bmp），请先选择包含图片与 .txt 标注的文件夹！")
-            self.select_tab(1)
+            self.select_tab("dataset")
             return False
         return True
 
@@ -4278,9 +5291,29 @@ class ModernLocalTrainerGUI:
         if self.is_training:
             return
 
-        if not is_trainer_ready(PROJECT_ROOT / "KohakuMossTrainer"):
-            messagebox.showerror("引擎未安装", "未发现完整的 KohakuMossTrainer（缺少 pyproject.toml 或 src/kohakumoss），请先切换到【📦 底模与框架】选项卡并点击【一键安装 / 同步引擎】！")
-            self.select_tab(2)
+        adapter = self._get_active_adapter()
+        trainer_dir = adapter.get_trainer_dir(PROJECT_ROOT)
+        if not adapter.is_installed(PROJECT_ROOT):
+            messagebox.showerror(
+                "引擎未安装",
+                f"未发现完整的 {adapter.display_name} 引擎（目录：{trainer_dir.name}），请先切换到【📦 底模与框架】选项卡并点击【一键安装 / 同步引擎】！",
+            )
+            self.select_tab("models")
+            return
+
+        train_py = self.var_train_python.get().strip() or resolve_train_python(
+            "",
+            self.var_comfy_dir.get().strip(),
+            engine_id=adapter.engine_id,
+            engine_runtimes=self._engine_runtimes,
+        )
+        if not train_py or not is_project_isolated_python(train_py, PROJECT_ROOT, require_exists=True):
+            if messagebox.askyesno(
+                "独立运行环境未安装",
+                f"尚未检测到 {adapter.display_name} 的项目专属独立 Python 环境。\n\n是否立即打开【⚡ 一键安装独立环境】向导进行自动部署？",
+            ):
+                self.select_tab("models")
+                self.run_runtime_bootstrap_dialog()
             return
 
         if not self._check_dataset_inputs_ready():
@@ -4288,17 +5321,40 @@ class ModernLocalTrainerGUI:
 
         multi_mode = bool(self.var_multi_subset.get())
 
-        cleaned, err_msg = validate_training_params(self._collect_raw_params())
+        cleaned, err_msg = validate_engine_params(
+            self._collect_raw_params(),
+            model_family=adapter.model_family,
+            engine_id=adapter.engine_id,
+        )
         if err_msg:
             messagebox.showerror("参数格式错误", err_msg)
             return
 
+        if adapter.engine_id == "fizgig":
+            missing_slots = []
+            for slot in adapter.get_model_slots():
+                if not slot.required:
+                    continue
+                val_p = str(cleaned.get(slot.config_key, "") or "").strip()
+                if not val_p or not Path(val_p).is_file():
+                    missing_slots.append(slot.label)
+            if missing_slots:
+                if messagebox.askyesno(
+                    "缺少必需底模权重",
+                    f"以下 {adapter.display_name} 必需底模尚未配置或文件不存在：\n• "
+                    + "\n• ".join(missing_slots)
+                    + "\n\n是否立即打开【📥 一键拉取缺失底模】窗口补齐？",
+                ):
+                    self.select_tab("models")
+                    self.open_model_download_dialog()
+                return
+
         mode_code = (self.var_train_mode.get() or "fresh").strip()
-        if mode_code == "fresh":
+        if mode_code == "fresh" and adapter.engine_id == "kohaku":
             try:
                 import train_local
 
-                existing = train_local.list_lora_checkpoints(PROJECT_ROOT / "KohakuMossTrainer", cleaned["lora_name"], "")
+                existing = train_local.list_lora_checkpoints(trainer_dir, cleaned["lora_name"], "")
                 if existing:
                     latest_step, _ = existing[-1]
                     choice = messagebox.askyesnocancel(
@@ -4316,9 +5372,38 @@ class ModernLocalTrainerGUI:
                         self.refresh_resume_status()
             except Exception:
                 pass
+        elif mode_code == "fresh" and adapter.engine_id == "fizgig":
+            try:
+                import train_fizgig_local
+
+                f_slug = train_fizgig_local.safe_run_slug(cleaned["lora_name"])
+                f_run_dir = PROJECT_ROOT / "workspace" / "fizgig_runs" / f_slug
+                f_states = train_fizgig_local.list_fizgig_states(f_run_dir, cleaned["lora_name"], "")
+                if f_states:
+                    latest_ep, _ = f_states[-1]
+                    choice = messagebox.askyesnocancel(
+                        "发现同名 Fizgig 历史断点！",
+                        f"在任务 [{cleaned['lora_name']}] 下发现已存在【第 {latest_ep} Epoch】的完整断点！\n\n"
+                        "• 点击【是】：改为接着历史进度继续训练 (Resume，强烈推荐)\n"
+                        "• 点击【否】：按当前【全新训练】覆盖重新开始\n"
+                        "• 点击【取消】：暂不启动，返回检查设置",
+                    )
+                    if choice is None:
+                        return
+                    if choice is True:
+                        mode_code = "resume"
+                        self.var_train_mode.set("resume")
+                        self.refresh_resume_status()
+            except Exception:
+                pass
 
         self.save_local_config()
         (PROJECT_ROOT / "workspace" / ".pause_request").unlink(missing_ok=True)
+        if adapter.engine_id == "fizgig":
+            import train_fizgig_local
+
+            f_slug = train_fizgig_local.safe_run_slug(cleaned["lora_name"])
+            (PROJECT_ROOT / "workspace" / "fizgig_runs" / f_slug / "output" / ".pause_requested").unlink(missing_ok=True)
 
         subsets_manifest_path = None
         if multi_mode:
@@ -4327,17 +5412,24 @@ class ModernLocalTrainerGUI:
             subsets_manifest_path.parent.mkdir(parents=True, exist_ok=True)
             subsets_manifest_path.write_text(json.dumps(self.subsets, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        raw_gpu_sel = (self.var_gpu_device.get() or "auto").strip()
-        gpu_idx = raw_gpu_sel.split(":", 1)[0].strip() if ":" in raw_gpu_sel else raw_gpu_sel
-        train_py = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
-        cmd = build_train_command(cleaned, mode_code, subsets_manifest_path, train_python=train_py, gpu_device=gpu_idx)
+        gpu_idx = self._extract_gpu_device_id(self.var_gpu_device.get())
+        cmd = build_engine_train_command(
+            cleaned,
+            mode_code,
+            subsets_manifest_path,
+            train_python=train_py,
+            gpu_device=gpu_idx,
+            model_family=adapter.model_family,
+            engine_id=adapter.engine_id,
+        )
 
         self.is_training = True
+        self._active_train_engine_id = adapter.engine_id
         self._pause_requested = False
         self._user_stopped = False
         self.monitor.set_running_state(True)
         self.monitor.log(
-            f"\n[{datetime.datetime.now().strftime('%H:%M:%S')}] 🚀 触发训练指令 (模式: {mode_code})：\n"
+            f"\n[{datetime.datetime.now().strftime('%H:%M:%S')}] 🚀 触发训练指令 ({adapter.display_name} · 模式: {mode_code})：\n"
             f"{' '.join(cmd)}\n" + "=" * 75 + "\n"
         )
         self.monitor.start_metrics_polling(reset_chart=(mode_code != "resume"))
@@ -4346,17 +5438,18 @@ class ModernLocalTrainerGUI:
 
     def run_subprocess_worker(self, cmd: list):
         try:
+            adapter = self._get_active_adapter()
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
-            raw_gpu_sel = (self.var_gpu_device.get() or "auto").strip()
-            gpu_idx = raw_gpu_sel.split(":", 1)[0].strip() if ":" in raw_gpu_sel else raw_gpu_sel
+            gpu_idx = self._extract_gpu_device_id(self.var_gpu_device.get())
             env.update(get_safe_ascii_cache_env(PROJECT_ROOT, gpu_idx))
             env["PYTHONPATH"] = build_runtime_pythonpath(
-                PROJECT_ROOT / "KohakuMossTrainer",
+                adapter.get_trainer_dir(PROJECT_ROOT),
                 PROJECT_ROOT,
                 env.get("PYTHONPATH", ""),
+                engine_id=adapter.engine_id,
             )
 
             self.process = subprocess.Popen(
@@ -4388,8 +5481,20 @@ class ModernLocalTrainerGUI:
             return
         self._pause_requested = True
         request_graceful_pause(PROJECT_ROOT / "workspace")
+        eng_id = getattr(self, "_active_train_engine_id", self._get_active_adapter().engine_id)
+        if eng_id == "fizgig":
+            try:
+                import train_fizgig_local
+
+                f_slug = train_fizgig_local.safe_run_slug(self.var_lora_name.get().strip() or "my_anima_lora")
+                fiz_pause = PROJECT_ROOT / "workspace" / "fizgig_runs" / f_slug / "output" / ".pause_requested"
+                fiz_pause.parent.mkdir(parents=True, exist_ok=True)
+                fiz_pause.write_text("pause", encoding="utf-8")
+            except Exception:
+                pass
         self.monitor.set_pause_pending()
-        self.monitor.log("\n⏳ [安全暂停指令已下发] 正在等待当前步计算完成并完整保存断点，请勿强行关窗...\n")
+        wait_unit = "当前 Epoch" if eng_id == "fizgig" else "当前步"
+        self.monitor.log(f"\n⏳ [安全暂停指令已下发] 正在等待{wait_unit}计算完成并完整保存断点，请勿强行关窗...\n")
 
     def stop_training(self):
         if not self.is_training or self.process is None:
@@ -4420,8 +5525,16 @@ class ModernLocalTrainerGUI:
             messagebox.showinfo("⏸️ 已安全保存进度", "当前步检查点与状态已完整保存！随时可在【📂 数据与续炼】选 Resume 接着练。")
         elif self._user_stopped:
             self._user_stopped = False
-            rescued = rescue_latest_weights(lora_name, output_dir, self.var_comfy_dir.get().strip(), bool(self.var_copy_comfy.get()))
-            msg = f"⏹ 训练已被用户强制中断（已抢救至第 {rescued} 步权重）。" if rescued else "⏹ 训练已被用户强制中断。"
+            eng_id = getattr(self, "_active_train_engine_id", self._get_active_adapter().engine_id)
+            rescued = rescue_latest_weights(
+                lora_name,
+                output_dir,
+                self.var_comfy_dir.get().strip(),
+                bool(self.var_copy_comfy.get()),
+                engine_id=eng_id,
+            )
+            unit_lbl = "Epoch" if eng_id == "fizgig" else "步"
+            msg = f"⏹ 训练已被用户强制中断（已抢救至第 {rescued} {unit_lbl}权重）。" if rescued else "⏹ 训练已被用户强制中断。"
             self.monitor.log(f"\n{msg}\n")
             self.refresh_resume_status()
         elif returncode == 0:
@@ -4461,6 +5574,7 @@ class ModernLocalTrainerGUI:
             self.var_r2_bucket, self.var_r2_prefix, self.var_r2_access_key_id,
             self.var_kaggle_max_run_min, self.var_kaggle_keep_resume, self.var_kaggle_pull_scope,
             self.var_target_compute, self.var_manual_img_count,
+            self.var_model_family, self.var_engine_id,
         ]
         for var in tracked_vars:
             var.trace_add("write", lambda *_: self._schedule_dirty_check())
@@ -4474,245 +5588,54 @@ class ModernLocalTrainerGUI:
                 self.root.after_cancel(dirty_job)
             except Exception:
                 pass
-        if hasattr(self, "root"):
-            try:
-                self._dirty_check_job = self.root.after(150, self._update_active_profile_bar)
-            except Exception:
-                pass
+        if hasattr(self, "root") and not self._closing:
+            self._dirty_check_job = self._schedule_after(150, self._update_active_profile_bar)
 
     def has_unsaved_profile_changes(self) -> bool:
-        """判断当前控制台参数相对于已绑定的任务档案是否存在未保存修改。"""
-        if not self.active_profile_id or self._active_profile_snapshot is None:
-            return False
-        return bool(compute_profile_diff(self._active_profile_snapshot, self._collect_raw_params()))
+        return self.profile_ctrl.has_unsaved_profile_changes()
 
     def _confirm_unsaved_profile_before_switch(self) -> bool:
-        """切换任务档案前拦截未保存改动；返回 True 表示允许继续切换，False 表示取消切换。"""
-        if not self.has_unsaved_profile_changes():
-            return True
-        name = (self._active_profile_record or {}).get("name") or self.active_profile_id
-        ans = messagebox.askyesnocancel(
-            "当前任务档案有未保存修改",
-            f"当前任务档案「{name}」的参数已被修改但尚未保存。\n\n"
-            "• 点击【是】：先保存修改到当前档案，再切换\n"
-            "• 点击【否】：放弃当前修改，直接切换\n"
-            "• 点击【取消】：留在本任务继续编辑",
-            icon="warning",
-        )
-        if ans is None:
-            return False
-        if ans is True:
-            return bool(self.save_active_profile(silent=True))
-        return True
+        return self.profile_ctrl.confirm_unsaved_profile_before_switch()
 
     def _update_active_profile_bar(self):
-        """刷新左侧顶部快捷任务条的当前任务名称、未保存标记及快捷下拉选项。"""
-        self._dirty_check_job = None
-        if self.active_profile_id and self._active_profile_record:
-            name = self._active_profile_record.get("name", self.active_profile_id)
-            dirty = self.has_unsaved_profile_changes()
-            dirty_suffix = "  *未保存" if dirty else ""
-            self.var_active_profile_badge.set(f"📌 当前任务：{name}{dirty_suffix}")
-            target_display = self._format_quick_choice_label(self._active_profile_record)
-            if self.var_quick_profile_select.get() != target_display:
-                self.var_quick_profile_select.set(target_display)
-        else:
-            self.var_active_profile_badge.set("📌 当前任务：未绑定（草稿，点右方【➕ 另存】保存）")
-            if self.var_quick_profile_select.get() != "（未绑定任务档案）":
-                self.var_quick_profile_select.set("（未绑定任务档案）")
+        return self.profile_ctrl.update_active_profile_bar()
 
     @staticmethod
     def _format_quick_choice_label(record: dict) -> str:
-        prefix = "⭐ " if record.get("pinned") else ""
-        tc = (record.get("config") or {}).get("target_compute", "local")
-        badge = {"local": "💻", "kaggle_t4x2": "☁️", "kaggle_t4x1": "⚡"}.get(tc, "🧩")
-        return f"{prefix}{badge} {record.get('name', record.get('id', 'task'))} [{record.get('id', '')}]"
+        return ProfileController.format_quick_choice_label(record)
 
     def _sync_quick_profile_combobox(self, all_records: list):
-        choices = ["（未绑定任务档案）"]
-        mapping = {}
-        for rec in all_records:
-            label = self._format_quick_choice_label(rec)
-            choices.append(label)
-            mapping[label] = rec["id"]
-        self._profile_quick_choices = mapping
-        if hasattr(self, "cb_quick_profile"):
-            self.cb_quick_profile.configure(values=choices)
-        if self.active_profile_id and self._active_profile_record:
-            cur_lbl = self._format_quick_choice_label(self._active_profile_record)
-            if cur_lbl in mapping:
-                self.var_quick_profile_select.set(cur_lbl)
-                return
-        self.var_quick_profile_select.set("（未绑定任务档案）")
+        return self.profile_ctrl.sync_quick_profile_combobox(all_records)
 
     def _restore_active_profile_state(self):
-        """启动时恢复上次绑定的档案元信息与基准快照（档案缺失时自动退回未绑定状态）。"""
-        if not self.active_profile_id:
-            self._active_profile_record = None
-            self._active_profile_snapshot = None
-            return
-        try:
-            rec = load_task_profile(self.active_profile_id, self.profiles_dir)
-            self._active_profile_record = rec
-            self._active_profile_snapshot = sanitize_profile_config(rec.get("config", {}))
-        except Exception:
-            self.active_profile_id = ""
-            self._active_profile_record = None
-            self._active_profile_snapshot = None
+        return self.profile_ctrl.restore_active_profile_state()
 
     def _resolve_profile_category_filter_key(self) -> str:
-        label = (self.var_profile_cat_filter.get() or "全部类型").strip()
-        for key, txt in PROFILE_CATEGORIES:
-            if txt == label or key == label:
-                return key
-        return "all"
+        return self.profile_ctrl.resolve_profile_category_filter_key()
+
+    def _resolve_profile_family_filter_key(self) -> str:
+        return self.profile_ctrl.resolve_profile_family_filter_key()
 
     def refresh_profile_list(self, select_id: str = None):
-        """刷新任务档案列表、快捷下拉框以及选中档案的详情透视区。"""
-        warnings = []
-        all_records = list_task_profiles(self.profiles_dir, warnings=warnings)
-        if warnings:
-            self.monitor.log(f"⚠️ [任务档案] 跳过 {len(warnings)} 个损坏 JSON 文件：{'; '.join(warnings)}\n")
-
-        self._sync_quick_profile_combobox(all_records)
-        filtered = list_task_profiles(
-            self.profiles_dir,
-            query=self.var_profile_search.get().strip(),
-            compute_filter=self.var_profile_compute_filter.get().strip() or "all",
-            category_filter=self._resolve_profile_category_filter_key(),
-        )
-        self._profile_records_cache = filtered
-        self.var_profile_count_stat.set(f"显示 {len(filtered)} / 共 {len(all_records)} 份档案")
-
-        if not hasattr(self, "profile_tree"):
-            return
-
-        cur_sel = select_id or (self.profile_tree.selection()[0] if self.profile_tree.selection() else None)
-        for iid in self.profile_tree.get_children():
-            self.profile_tree.delete(iid)
-
-        for rec in filtered:
-            sm = format_profile_summary(rec)
-            name_disp = rec["name"]
-            if rec["id"] == self.active_profile_id:
-                name_disp = f"▶ {name_disp}"
-            self.profile_tree.insert(
-                "",
-                tk.END,
-                iid=rec["id"],
-                values=(
-                    sm["pinned_icon"],
-                    name_disp,
-                    sm["compute_label"],
-                    sm["algo_spec"],
-                    sm["steps_lr"],
-                    sm["cloud_src"],
-                    sm["updated_short"],
-                ),
-            )
-
-        target_iid = None
-        if cur_sel and self.profile_tree.exists(cur_sel):
-            target_iid = cur_sel
-        elif self.active_profile_id and self.profile_tree.exists(self.active_profile_id):
-            target_iid = self.active_profile_id
-        elif filtered:
-            target_iid = filtered[0]["id"]
-
-        if target_iid:
-            self.profile_tree.selection_set(target_iid)
-            self.profile_tree.focus(target_iid)
-            self.on_profile_tree_select()
-        else:
-            self._render_profile_detail(None)
+        return self.profile_ctrl.refresh_profile_list(select_id=select_id)
 
     def reset_profile_filters(self):
-        self.var_profile_search.set("")
-        self.var_profile_compute_filter.set("all")
-        self.var_profile_cat_filter.set("全部类型")
-        self.refresh_profile_list()
+        return self.profile_ctrl.reset_profile_filters()
 
     def _get_selected_profile_id(self) -> str:
-        if not hasattr(self, "profile_tree"):
-            return ""
-        sel = self.profile_tree.selection()
-        return str(sel[0]) if sel else ""
+        return self.profile_ctrl.get_selected_profile_id()
 
     def _find_cached_profile(self, profile_id: str):
-        for rec in self._profile_records_cache:
-            if rec.get("id") == profile_id:
-                return rec
-        return None
+        return self.profile_ctrl.find_cached_profile(profile_id)
 
     def _render_profile_kaggle_projects(self, record):
-        """刷新 Tab 5【关联 Kaggle 训练项目页面】Treeview 与计数标题。"""
-        if not hasattr(self, "profile_kproj_tree"):
-            return
-        self._profile_kproj_rows = {}
-        for iid in self.profile_kproj_tree.get_children():
-            self.profile_kproj_tree.delete(iid)
-
-        if not record:
-            self.var_profile_kproj_title.set("☁️ 关联 Kaggle 训练项目页面（请先选中一份任务档案）")
-            return
-
-        kprojs = list(record.get("kaggle_projects") or [])
-        self.var_profile_kproj_title.set(
-            f"☁️ 档案「{record.get('name', '')}」关联的 Kaggle 训练项目页面（共 {len(kprojs)} 个）"
-        )
-        for idx, kp in enumerate(kprojs):
-            kid = str(kp.get("kernel_id", "") or "").strip()
-            if not kid:
-                continue
-            mode_lbl = "⚡ 交互Notebook" if kp.get("mode") == "interactive" else "🚀 后台批处理"
-            t_lbl = str(kp.get("pushed_at") or "").replace("T", " ").rstrip("Z")[:16] or "-"
-            iid = f"{record.get('id', 'p')}::{idx}::{kid}"
-            self._profile_kproj_rows[iid] = dict(kp)
-            self.profile_kproj_tree.insert(
-                "",
-                tk.END,
-                iid=iid,
-                values=(
-                    kid,
-                    kp.get("lora_name", "") or "-",
-                    mode_lbl,
-                    t_lbl,
-                    kp.get("url", ""),
-                ),
-            )
-        kids = self.profile_kproj_tree.get_children()
-        if kids:
-            self.profile_kproj_tree.selection_set(kids[0])
-            self.profile_kproj_tree.focus(kids[0])
+        return self.profile_ctrl.render_profile_kaggle_projects(record)
 
     def _render_profile_detail(self, record):
-        self._render_profile_kaggle_projects(record)
-        if not hasattr(self, "profile_detail_text"):
-            return
-        self.profile_detail_text.config(state=tk.NORMAL)
-        self.profile_detail_text.delete("1.0", tk.END)
-        if not record:
-            self.var_profile_detail_title.set("📄 档案详情透视")
-            self.profile_detail_text.insert(
-                "1.0",
-                f"当前暂无选中档案。点击上方【➕ 新建任务档案】可将当前配置保存为独立任务，或基于 {len(PRESETS)} 套黄金预设快速创建新模板。",
-            )
-        else:
-            sm = format_profile_summary(record)
-            active_tag = " [当前激活]" if record.get("id") == self.active_profile_id else ""
-            self.var_profile_detail_title.set(f"📄 档案详情：{record.get('name', '')}{active_tag}")
-            self.profile_detail_text.insert("1.0", sm["detail_text"])
-        self.profile_detail_text.config(state=tk.DISABLED)
+        return self.profile_ctrl.render_profile_detail(record)
 
     def on_profile_tree_select(self):
-        pid = self._get_selected_profile_id()
-        rec = self._find_cached_profile(pid)
-        if rec is None and pid:
-            try:
-                rec = load_task_profile(pid, self.profiles_dir)
-            except Exception:
-                rec = None
-        self._render_profile_detail(rec)
+        return self.profile_ctrl.on_profile_tree_select()
 
     def apply_config_dict(
         self,
@@ -4724,6 +5647,10 @@ class ModernLocalTrainerGUI:
     ):
         """将任务配置字典原子化回填到全部本地/云端控件，并在结束时统一刷新联动面板。"""
         clean_cfg = sanitize_profile_config(cfg)
+        target_fam = clean_cfg.get("model_family", DEFAULT_MODEL_FAMILY)
+        target_eng = clean_cfg.get("engine", DEFAULT_ENGINE_ID)
+        if target_fam != self.active_adapter.model_family or target_eng != self.active_adapter.engine_id:
+            self.engine_ctrl.switch_engine(target_fam, target_eng, silent=True, skip_profile_guard=True)
         if preserve_missing_env_paths:
             cur_raw = self._collect_raw_params()
             if not clean_cfg.get("comfy_models_dir") or not os.path.exists(clean_cfg["comfy_models_dir"]):
@@ -4873,148 +5800,242 @@ class ModernLocalTrainerGUI:
         self.highlight_active_preset(preset_id or None)
 
     def load_profile_by_id(self, profile_id: str, *, switch_to_tab=None, skip_dirty_check: bool = False) -> bool:
-        """载入指定任务档案到主控制台（包含运行态拦截与未保存修改提示）。"""
-        if self.is_training or self._cloud_busy:
-            messagebox.showwarning("任务正在运行", "当前本地训练或云端操作正在进行中，请结束后再切换任务档案。")
-            self._update_active_profile_bar()
-            return False
-
-        if not skip_dirty_check and not self._confirm_unsaved_profile_before_switch():
-            self._update_active_profile_bar()
-            return False
-
-        try:
-            rec = load_task_profile(profile_id, self.profiles_dir)
-            rec = touch_profile_loaded(rec["id"], self.profiles_dir)
-        except Exception as err:
-            messagebox.showerror("载入档案失败", f"无法读取任务档案 [{profile_id}]：\n{err}")
-            self.refresh_profile_list()
-            return False
-
-        self.apply_config_dict(
-            rec["config"],
-            preserve_missing_env_paths=True,
-            preset_id=rec.get("preset_id") or None,
-            clear_ephemeral_r2_url=True,
-        )
-        self.active_profile_id = rec["id"]
-        self._active_profile_record = rec
-        self._active_profile_snapshot = sanitize_profile_config(self._collect_raw_params())
-        self.save_local_config()
-        self.refresh_profile_list(select_id=rec["id"])
-        self._update_active_profile_bar()
-        self.monitor.log(f"[任务档案] 已载入「{rec['name']}」(ID={rec['id']}, 算力={rec['config'].get('target_compute')})\n")
-        if switch_to_tab is not None:
-            self.select_tab(switch_to_tab)
-        return True
+        return self.profile_ctrl.load_profile_by_id(profile_id, switch_to_tab=switch_to_tab, skip_dirty_check=skip_dirty_check)
 
     def load_selected_profile(self, switch_to_tab=None):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先在列表中选中要载入的任务档案。")
-            return
-        self.load_profile_by_id(pid, switch_to_tab=switch_to_tab)
+        return self.profile_ctrl.load_selected_profile(switch_to_tab=switch_to_tab)
 
     def _on_quick_profile_selected(self, _event=None):
-        sel_label = self.var_quick_profile_select.get()
-        pid = self._profile_quick_choices.get(sel_label)
-        if not pid:
-            if not self.active_profile_id:
-                return
-            if not self._confirm_unsaved_profile_before_switch():
-                self._update_active_profile_bar()
-                return
-            self.active_profile_id = ""
-            self._active_profile_record = None
-            self._active_profile_snapshot = None
-            self.save_local_config()
-            self.refresh_profile_list()
-            self._update_active_profile_bar()
-            return
-        if pid == self.active_profile_id:
-            return
-        self.load_profile_by_id(pid)
+        return self.profile_ctrl.on_quick_profile_selected(_event)
 
     def save_active_profile(self, silent: bool = False) -> bool:
-        """将当前控制台参数保存回当前激活档案；若尚未绑定档案，引导打开另存弹窗。"""
-        if not self.active_profile_id or not self._active_profile_record:
-            if silent:
-                return False
-            self.open_create_profile_dialog("current")
-            return False
-
-        cur = self._active_profile_record
-        preset_id = getattr(self, "_active_preset_id", None) or cur.get("preset_id", "")
-        try:
-            updated = save_task_profile(
-                name=cur["name"],
-                config=self._collect_raw_params(),
-                profiles_dir=self.profiles_dir,
-                profile_id=cur["id"],
-                category=cur.get("category", "custom"),
-                tags=cur.get("tags", []),
-                notes=cur.get("notes", ""),
-                preset_id=preset_id or "",
-                pinned=bool(cur.get("pinned", False)),
-                overwrite=True,
-            )
-            self._active_profile_record = updated
-            self._active_profile_snapshot = sanitize_profile_config(self._collect_raw_params())
-            self.save_local_config()
-            self.refresh_profile_list(select_id=updated["id"])
-            self._update_active_profile_bar()
-            self.monitor.log(f"[任务档案] 已保存当前参数到「{updated['name']}」\n")
-            if not silent:
-                messagebox.showinfo("保存成功", f"已将当前本地与云端参数保存至任务档案「{updated['name']}」。")
-            return True
-        except Exception as err:
-            messagebox.showerror("保存失败", str(err))
-            return False
+        return self.profile_ctrl.save_active_profile(silent=silent)
 
     def save_current_to_selected_profile(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先在列表中选中一个目标档案。")
-            return
-        rec = self._find_cached_profile(pid) or load_task_profile(pid, self.profiles_dir)
-        if pid != self.active_profile_id:
-            if not messagebox.askyesno(
-                "确认覆盖保存",
-                f"确定将当前控制台的全部参数覆盖保存到档案「{rec['name']}」吗？",
-            ):
-                return
-        preset_id = getattr(self, "_active_preset_id", None) or rec.get("preset_id", "")
-        updated = save_task_profile(
-            name=rec["name"],
-            config=self._collect_raw_params(),
-            profiles_dir=self.profiles_dir,
-            profile_id=rec["id"],
-            category=rec.get("category", "custom"),
-            tags=rec.get("tags", []),
-            notes=rec.get("notes", ""),
-            preset_id=preset_id or "",
-            pinned=bool(rec.get("pinned", False)),
-            overwrite=True,
-        )
-        self.active_profile_id = updated["id"]
-        self._active_profile_record = updated
-        self._active_profile_snapshot = sanitize_profile_config(self._collect_raw_params())
-        self.save_local_config()
-        self.refresh_profile_list(select_id=updated["id"])
-        self._update_active_profile_bar()
-        self.monitor.log(f"[任务档案] 已覆盖保存至「{updated['name']}」\n")
-        messagebox.showinfo("保存成功", f"已将当前参数保存至档案「{updated['name']}」并设为当前激活任务。")
+        return self.profile_ctrl.save_current_to_selected_profile()
 
-    def _handle_tk_callback_exception(self, exc, val, tb):
-        """兜底捕获 Tkinter UI 回调中未处理异常，写入日志并弹窗提示（防 pythonw 无控制台下静默失灵）。"""
-        err_text = "".join(traceback.format_exception(exc, val, tb))
+    def _collect_support_context(self) -> dict:
+        """采集脱敏后的当前运行时上下文用于崩溃/排障导出。"""
+        adapter = getattr(self, "active_adapter", None)
+        return {
+            "model_family": getattr(adapter, "model_family", ""),
+            "engine_id": getattr(adapter, "engine_id", ""),
+            "train_python": self.var_train_python.get().strip() if hasattr(self, "var_train_python") else "",
+            "is_training": bool(getattr(self, "is_training", False)),
+            "cloud_busy": bool(getattr(self, "_cloud_busy", False)),
+            "active_profile_id": str(getattr(self, "active_profile_id", "") or ""),
+        }
+
+    def _export_doctor_report_ui(self, body_text: str, raw_rep: dict, engine_id: str, py_exe: str, parent_dlg=None):
+        """打开保存对话框将本次硬件诊断报告导出为 TXT 或 JSON 文件。"""
+        import datetime as _dt
+
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = filedialog.asksaveasfilename(
+            parent=parent_dlg or self.root,
+            title="导出硬件诊断报告",
+            initialdir=str(get_logs_dir(PROJECT_ROOT)),
+            initialfile=f"lohnaz_doctor_{engine_id}_{stamp}.txt",
+            defaultextension=".txt",
+            filetypes=[
+                ("文本诊断报告 (*.txt)", "*.txt"),
+                ("JSON 结构化报告 (*.json)", "*.json"),
+            ],
+        )
+        if not out_path:
+            return
+        try:
+            saved = export_doctor_report(
+                body_text,
+                raw_rep,
+                Path(out_path),
+                engine_id=engine_id,
+                python_exe=py_exe,
+                project_root=PROJECT_ROOT,
+            )
+            log_app_event("INFO", f"已导出硬件诊断报告: {saved}")
+            messagebox.showinfo("导出成功", f"硬件诊断报告已导出至：\n{saved}", parent=parent_dlg or self.root)
+        except Exception as err:
+            log_app_event("ERROR", f"导出硬件诊断报告失败: {err}", exc_info=True)
+            messagebox.showerror("导出失败", str(err), parent=parent_dlg or self.root)
+
+    def _trigger_toolchain_install_ui(self, missing_info: dict, parent_dlg=None):
+        """确认后拉起管理员提权窗口一键安装缺失的系统 MSVC / Win11 SDK / CUDA Toolkit。"""
+        items = []
+        if missing_info.get("needs_msvc"):
+            items.append("• Visual Studio 2022 Build Tools (MSVC C++ 桌面工具链)")
+        if missing_info.get("needs_win_sdk") or missing_info.get("needs_msvc"):
+            items.append("• Windows 11 SDK (独立官方包 Microsoft.WindowsSDK.10.0.22621)")
+        if missing_info.get("needs_cuda_toolkit"):
+            items.append(f"• NVIDIA CUDA Toolkit ({missing_info.get('torch_cuda') or '最新版'})")
+        if not items:
+            messagebox.showinfo("已就绪", "未检测到需要补装的系统编译器组件。", parent=parent_dlg or self.root)
+            return
+
+        proceed = messagebox.askyesno(
+            "一键补装系统编译工具链",
+            "检测到系统级 C++/CUDA 编译工具链缺失：\n"
+            + "\n".join(items)
+            + "\n\n注意：Windows 独立组件由系统管理员权限安装，预计占用约 10~13 GB 磁盘空间。\n"
+            "点击「是」将弹出系统 UAC 提权窗口并自动调用 winget 完成安装。\n"
+            "安装完成后请重启 Lohnaz Trainer 再执行一次硬件诊断。",
+            parent=parent_dlg or self.root,
+        )
+        if not proceed:
+            return
+
+        res = launch_elevated_toolchain_installer(missing_info, project_root=PROJECT_ROOT)
+        if res.get("ok"):
+            self.monitor.log(f"[系统工具链] 已启动管理员自动安装脚本：{res.get('script_path')}\n")
+            messagebox.showinfo(
+                "已拉起安装程序",
+                "已打开管理员 PowerShell 安装窗口。\n请等待该窗口内安装全部完成并按提示关闭后，重启 Lohnaz Trainer 再复检。",
+                parent=parent_dlg or self.root,
+            )
+        else:
+            self.monitor.log(f"❌ [系统工具链] 拉起管理员安装失败：{res.get('error')}\n")
+            messagebox.showerror(
+                "未能启动提权安装",
+                f"{res.get('error')}\n\n脚本已保存至：{res.get('script_path')}\n你也可以右键使用管理员 PowerShell 手动运行该脚本。",
+                parent=parent_dlg or self.root,
+            )
+
+    def export_diagnostic_bundle_ui(self, *, extra_error_text: str = "", parent_dlg=None):
+        """一键导出脱敏排障日志包 (.zip)，包含运行日志、报错日志、崩溃报告、控制台输出与最新诊断结果。"""
+        import datetime as _dt
+
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_zip = filedialog.asksaveasfilename(
+            parent=parent_dlg or self.root,
+            title="导出脱敏排障日志包 (.zip)",
+            initialdir=str(get_logs_dir(PROJECT_ROOT)),
+            initialfile=f"lohnaz_support_bundle_{stamp}.zip",
+            defaultextension=".zip",
+            filetypes=[("ZIP 排障诊断包 (*.zip)", "*.zip")],
+        )
+        if not out_zip:
+            return
+        try:
+            monitor_txt = self.monitor.get_console_text() if hasattr(self, "monitor") and self.monitor else ""
+            last_doc = getattr(self, "_last_doctor_result", None) or {}
+            saved = export_diagnostic_bundle(
+                Path(out_zip),
+                project_root=PROJECT_ROOT,
+                app_context=self._collect_support_context(),
+                monitor_text=monitor_txt,
+                extra_error_text=extra_error_text,
+                latest_doctor_text=last_doc.get("text", ""),
+                latest_doctor_raw=last_doc.get("raw") or {},
+            )
+            log_app_event("INFO", f"已导出脱敏排障日志包: {saved}")
+            messagebox.showinfo(
+                "导出成功",
+                f"排障诊断包已生成（已自动脱敏 HF/Kaggle/R2 等全部敏感密钥）：\n{saved}\n\n可直接发送给开发者定位修复问题。",
+                parent=parent_dlg or self.root,
+            )
+        except Exception as err:
+            log_app_event("ERROR", f"导出排障包失败: {err}", exc_info=True)
+            messagebox.showerror("导出失败", str(err), parent=parent_dlg or self.root)
+
+    def open_runtime_logs_viewer(self):
+        """查看最近的运行日志 (logs/app.log) 与错误日志 (logs/errors.log)，支持导出排障包。"""
+        logs_dir = get_logs_dir(PROJECT_ROOT)
+        sections = []
+        for label, fname in (
+            ("=== 最近错误与崩溃记录 (errors.log) ===", "errors.log"),
+            ("=== 最近运行日志 (app.log 末尾 300 行) ===", "app.log"),
+        ):
+            fpath = logs_dir / fname
+            sections.append(label)
+            if fpath.is_file():
+                try:
+                    raw_lines = sanitize_log_text(fpath.read_text(encoding="utf-8", errors="replace")).splitlines()
+                    tail = "\n".join(raw_lines[-300:]) if raw_lines else "（空）"
+                    sections.append(tail)
+                except Exception as err:
+                    sections.append(f"读取失败: {err}")
+            else:
+                sections.append("（暂无记录）")
+            sections.append("")
+
+        crash_dir = logs_dir / "crash_reports"
+        if crash_dir.is_dir():
+            cfiles = sorted((p for p in crash_dir.glob("crash_*.txt") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+            sections.append(f"=== 崩溃报告数量: {len(cfiles)} 份 (logs/crash_reports/) ===")
+            for cf in cfiles[:5]:
+                sections.append(f"  • {cf.name}")
+
+        body = "\n".join(sections).strip()
+        show_text_viewer_dialog(
+            self.root,
+            "Lohnaz Trainer 运行日志与报错记录",
+            f"日志目录：{logs_dir}",
+            self.accent_blue,
+            body,
+            size=(860, 600),
+            extra_buttons=[
+                ("📦 导出排障日志包 (.zip)", self.accent_yellow, lambda d=None: self.export_diagnostic_bundle_ui(parent_dlg=d)),
+                ("📂 打开日志目录", self.accent_green, lambda _d=None: open_in_explorer(str(logs_dir))),
+            ],
+        )
+
+    def _show_uncaught_error_ui(self, summary: str, tb_txt: str, crash_path):
+        """在主线程中安全弹出未捕获全局异常/后台线程异常报告窗（忽略测试关闭中窗口）。"""
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
         try:
             if hasattr(self, "monitor") and self.monitor is not None:
-                self.monitor.log(f"[界面回调异常]\n{err_text}\n")
+                self.monitor.log(f"❌ [未捕获异常] {summary}\n{tb_txt}\n")
+        except Exception:
+            pass
+        show_error_report_dialog(
+            self.root,
+            "捕获到未处理异常",
+            summary,
+            tb_txt,
+            crash_path=str(crash_path or ""),
+            on_export_bundle=lambda **kw: self.export_diagnostic_bundle_ui(**kw),
+        )
+
+    def _handle_tk_callback_exception(self, exc, val, tb):
+        """兜底捕获 Tkinter UI 回调中未处理异常，自动记录崩溃报告并弹出可一键导出排障包的报错窗。"""
+        if exc is KeyboardInterrupt or (isinstance(exc, type) and issubclass(exc, SystemExit)):
+            return
+        err_text = sanitize_log_text("".join(traceback.format_exception(exc, val, tb)))
+        crash_path = ""
+        try:
+            crash_path = str(
+                record_crash_report(
+                    exc,
+                    val,
+                    tb,
+                    context=self._collect_support_context(),
+                    source="tk.report_callback_exception",
+                    project_root=PROJECT_ROOT,
+                )
+            )
         except Exception:
             pass
         try:
-            messagebox.showerror("界面操作异常", f"执行界面操作时发生异常：\n{val}", parent=self.root)
+            if hasattr(self, "monitor") and self.monitor is not None:
+                self.monitor.log(f"❌ [界面回调异常]\n{err_text}\n")
+        except Exception:
+            pass
+        try:
+            if not getattr(self, "_closing", False) and self.root.winfo_exists():
+                show_error_report_dialog(
+                    self.root,
+                    "界面操作异常",
+                    f"执行界面操作时发生异常：{sanitize_log_text(str(val))}",
+                    err_text,
+                    crash_path=crash_path,
+                    on_export_bundle=lambda **kw: self.export_diagnostic_bundle_ui(**kw),
+                )
         except Exception:
             pass
 
@@ -5035,503 +6056,37 @@ class ModernLocalTrainerGUI:
         return dlg
 
     def open_create_profile_dialog(self, default_source: str = "current"):
-        """弹出新建任务档案弹窗（支持从当前参数保存 / 基于黄金预设+算力创建 / 复制已有档案）。"""
-        dlg = self._create_themed_dialog("➕ 新建 / 另存任务档案", "640x490")
-        dlg.minsize(620, 460)
-        body = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(1, weight=1)
-
-        cur_lora = self.var_lora_name.get().strip() or "my_moss_lora"
-        v_name = tk.StringVar(value=f"{cur_lora}_{self.var_target_compute.get().strip() or 'local'}")
-        cat_choices = [(k, lbl) for k, lbl in PROFILE_CATEGORIES if k != "all"]
-        v_cat = tk.StringVar(value=cat_choices[-1][1])
-        v_tags = tk.StringVar(value="")
-        v_notes = tk.StringVar(value="")
-        v_source = tk.StringVar(value=default_source if default_source in ("current", "preset", "copy") else "current")
-        preset_choices = [f"{p['id']} | {p['label']}" for p in PRESETS]
-        v_preset = tk.StringVar(value=preset_choices[0])
-        v_preset_compute = tk.StringVar(value=self.var_target_compute.get().strip() or "local")
-        all_existing = list_task_profiles(self.profiles_dir)
-        copy_choices = [f"{r['id']} | {r['name']}" for r in all_existing] or ["（暂无现有档案）"]
-        v_copy_src = tk.StringVar(value=copy_choices[0])
-        v_sync_lora = tk.BooleanVar(value=True)
-        v_load_now = tk.BooleanVar(value=True)
-
-        tk.Label(body, text="档案名称:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_name, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(body, text="任务分类:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(body, textvariable=v_cat, values=[lbl for _k, lbl in cat_choices], state="readonly").grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(body, text="标签 (逗号隔开):", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=2, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_tags, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(body, text="初始化来源:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9, "bold")).grid(row=3, column=0, sticky="w", pady=6)
-        src_frame = tk.Frame(body, bg=self.card_bg)
-        src_frame.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=6)
-
-        preset_row = tk.Frame(body, bg=self.card_bg)
-        preset_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=4)
-        preset_row.columnconfigure(1, weight=1)
-        tk.Label(preset_row, text="黄金预设:", bg=self.card_bg, fg=self.accent_blue, font=(self.font_family, 8, "bold")).grid(row=0, column=0, sticky="w", pady=2)
-        ttk.Combobox(preset_row, textvariable=v_preset, values=preset_choices, state="readonly").grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=2)
-        tk.Label(preset_row, text="目标算力:", bg=self.card_bg, fg=self.accent_blue, font=(self.font_family, 8, "bold")).grid(row=1, column=0, sticky="w", pady=4)
-        SegmentedSelector(
-            preset_row,
-            variable=v_preset_compute,
-            options=[
-                ("local", "💻 本机", self.accent_blue),
-                ("kaggle_t4x2", "☁️ 双卡T4", self.accent_green),
-                ("kaggle_t4x1", "⚡ 单卡T4", self.accent_yellow),
-            ],
-        ).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        copy_row = tk.Frame(body, bg=self.card_bg)
-        copy_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
-        copy_row.columnconfigure(1, weight=1)
-        tk.Label(copy_row, text="复制源档案:", bg=self.card_bg, fg=self.accent_purple, font=(self.font_family, 8, "bold")).grid(row=0, column=0, sticky="w")
-        ttk.Combobox(copy_row, textvariable=v_copy_src, values=copy_choices, state="readonly").grid(row=0, column=1, sticky="ew", padx=(8, 0))
-
-        def _toggle_src_rows():
-            mode = v_source.get()
-            if mode == "preset":
-                preset_row.grid()
-                copy_row.grid_remove()
-            elif mode == "copy":
-                preset_row.grid_remove()
-                copy_row.grid()
-            else:
-                preset_row.grid_remove()
-                copy_row.grid_remove()
-            dlg.update_idletasks()
-            req_w = max(dlg.winfo_width(), 640)
-            req_h = dlg.winfo_reqheight()
-            if req_h > dlg.winfo_height():
-                dlg.geometry(f"{req_w}x{req_h}")
-
-        SegmentedSelector(
-            src_frame,
-            variable=v_source,
-            options=[
-                ("current", "保存当前参数", self.accent_green),
-                ("preset", f"基于 {len(PRESETS)} 套黄金预设", self.accent_blue),
-                ("copy", "复制已有档案", self.accent_purple),
-            ],
-            command=_toggle_src_rows,
-            padx=8,
-        ).pack(fill=tk.X)
-
-        tk.Label(body, text="任务备注:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=6, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_notes, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        ToggleButton(
-            body,
-            variable=v_sync_lora,
-            text_on="同步将 LoRA 名称与云端 Slug 对齐此任务名（防产出撞名）",
-            text_off="保持现有 LoRA 名称与云端 Slug 不变",
-            on_bg=self.accent_blue,
-            pady=3,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 4))
-
-        ToggleButton(
-            body,
-            variable=v_load_now,
-            text_on="创建后立即切换并绑定为当前激活任务",
-            text_off="仅保存到档案库（保持当前控制台不变）",
-            on_bg=self.accent_green,
-            pady=3,
-        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(0, 8))
-
-        def _submit():
-            try:
-                name = v_name.get().strip()
-                if not name:
-                    messagebox.showerror("名称不能为空", "请填写任务档案名称。", parent=dlg)
-                    return
-                cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
-                src_mode = v_source.get()
-                chosen_preset_id = getattr(self, "_active_preset_id", None) or ""
-
-                if src_mode == "preset":
-                    chosen_preset_id = v_preset.get().split("|", 1)[0].strip()
-                    cfg = build_config_from_preset(
-                        chosen_preset_id,
-                        v_preset_compute.get(),
-                        self._collect_raw_params(),
-                        lora_name=sanitize_profile_id(name, "my_moss_lora") if v_sync_lora.get() else "",
-                    )
-                elif src_mode == "copy":
-                    if not all_existing:
-                        messagebox.showerror("暂无档案", f"当前档案库为空，请选择“保存当前参数”或“基于 {len(PRESETS)} 套黄金预设”。", parent=dlg)
-                        return
-                    src_id = v_copy_src.get().split("|", 1)[0].strip()
-                    src_rec = load_task_profile(src_id, self.profiles_dir)
-                    cfg = dict(src_rec["config"])
-                    chosen_preset_id = src_rec.get("preset_id", "")
-                else:
-                    cfg = self._collect_raw_params()
-
-                if v_sync_lora.get() and src_mode != "preset":
-                    safe_lora = sanitize_profile_id(name, fallback=cfg.get("lora_name", "my_moss_lora"))
-                    cfg["lora_name"] = safe_lora
-                    cfg["kaggle_dataset_slug"] = sanitize_kaggle_slug(f"{safe_lora}-data", prefix="moss-data")
-                    cfg["kaggle_kernel_slug"] = sanitize_kaggle_slug(f"{safe_lora}-train", prefix="moss-train")
-
-                rec = save_task_profile(
-                    name=name,
-                    config=cfg,
-                    profiles_dir=self.profiles_dir,
-                    category=cat_key,
-                    tags=v_tags.get(),
-                    notes=v_notes.get(),
-                    preset_id=chosen_preset_id or "",
-                    pinned=False,
-                )
-            except Exception as err:
-                messagebox.showerror("创建档案失败", f"保存任务档案时出错：\n{err}", parent=dlg)
-                return
-
-            dlg.destroy()
-            if v_load_now.get():
-                self.load_profile_by_id(rec["id"], skip_dirty_check=True)
-            else:
-                self.refresh_profile_list(select_id=rec["id"])
-                self._update_active_profile_bar()
-            self.monitor.log(f"[任务档案] 已创建新档案「{rec['name']}」(ID={rec['id']})\n")
-
-        btn_bar = tk.Frame(body, bg=self.card_bg)
-        btn_bar.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
-        FlatButton(btn_bar, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=5, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        FlatButton(btn_bar, text="创建档案", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=16, pady=5, command=_submit).pack(side=tk.LEFT)
-        _toggle_src_rows()
+        return self.profile_ctrl.open_create_profile_dialog(default_source=default_source)
 
     def open_edit_profile_meta_dialog(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先在列表中选中要重命名或修改备注的档案。")
-            return
-        rec = load_task_profile(pid, self.profiles_dir)
-
-        dlg = self._create_themed_dialog(f"✏️ 编辑任务档案：{rec['name']}", "500x310")
-        body = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(1, weight=1)
-
-        cat_choices = [(k, lbl) for k, lbl in PROFILE_CATEGORIES if k != "all"]
-        cur_cat_lbl = next((lbl for k, lbl in cat_choices if k == rec.get("category")), cat_choices[-1][1])
-        v_name = tk.StringVar(value=rec["name"])
-        v_cat = tk.StringVar(value=cur_cat_lbl)
-        v_tags = tk.StringVar(value=", ".join(rec.get("tags", [])))
-        v_notes = tk.StringVar(value=rec.get("notes", ""))
-        v_sync = tk.BooleanVar(value=False)
-
-        tk.Label(body, text="档案名称:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_name, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
-        tk.Label(body, text="分类:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(body, textvariable=v_cat, values=[lbl for _k, lbl in cat_choices], state="readonly").grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
-        tk.Label(body, text="标签:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=2, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_tags, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
-        tk.Label(body, text="备注:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=3, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_notes, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        ToggleButton(
-            body,
-            variable=v_sync,
-            text_on="同时将档案内的 LoRA 名与云端 Slug 改为新名称",
-            text_off="仅修改档案名称与备注（不动 LoRA 名与 Slug）",
-            on_bg=self.accent_blue,
-            pady=3,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=8)
-
-        def _save():
-            try:
-                new_name = v_name.get().strip()
-                if not new_name:
-                    messagebox.showerror("名称不能为空", "请输入有效任务名称。", parent=dlg)
-                    return
-                cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
-                was_active = (pid == self.active_profile_id)
-                updated = rename_task_profile(
-                    pid,
-                    new_name,
-                    self.profiles_dir,
-                    update_lora_name=bool(v_sync.get()),
-                    update_cloud_slugs=bool(v_sync.get()),
-                    category=cat_key,
-                    tags=v_tags.get(),
-                    notes=v_notes.get(),
-                )
-            except Exception as err:
-                messagebox.showerror("保存修改失败", f"重命名或更新任务档案时出错：\n{err}", parent=dlg)
-                return
-            dlg.destroy()
-            if was_active:
-                self.active_profile_id = updated["id"]
-                self._active_profile_record = updated
-                if v_sync.get():
-                    self.apply_config_dict(updated["config"], preserve_missing_env_paths=True, preset_id=updated.get("preset_id") or None)
-                    self._active_profile_snapshot = sanitize_profile_config(self._collect_raw_params())
-                self.save_local_config()
-            self.refresh_profile_list(select_id=updated["id"])
-            self._update_active_profile_bar()
-
-        btn_bar = tk.Frame(body, bg=self.card_bg)
-        btn_bar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(8, 0))
-        FlatButton(btn_bar, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=4, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        FlatButton(btn_bar, text="保存修改", bg=self.accent_blue, fg="#11111b", font=(self.font_family, 9, "bold"), padx=14, pady=4, command=_save).pack(side=tk.LEFT)
+        return self.profile_ctrl.open_edit_profile_meta_dialog()
 
     def duplicate_selected_profile(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要复制的任务档案。")
-            return
-        try:
-            dup = duplicate_task_profile(pid, profiles_dir=self.profiles_dir, sync_lora_and_slugs=True)
-            self.refresh_profile_list(select_id=dup["id"])
-            self.monitor.log(f"[任务档案] 已复制为新档案「{dup['name']}」(ID={dup['id']})\n")
-        except Exception as err:
-            messagebox.showerror("复制失败", str(err))
+        return self.profile_ctrl.duplicate_selected_profile()
 
     def open_continue_profile_dialog(self):
-        """基于选中档案派生独立的断点续炼 / 权重继承二训任务（继承架构与云端配置，自动分配新 Slug）。"""
-        pid = self._get_selected_profile_id() or self.active_profile_id
-        if not pid:
-            messagebox.showinfo("提示", "请先在列表中选中一个源任务档案作为续炼基底。")
-            return
-        src = load_task_profile(pid, self.profiles_dir)
-
-        dlg = self._create_themed_dialog(f"🔁 派生续炼/二训任务（源：{src['name']}）", "560x360")
-        body = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(1, weight=1)
-
-        v_new_name = tk.StringVar(value=f"{src['name']}_v2")
-        v_mode = tk.StringVar(value="init_from")
-        v_path = tk.StringVar(value=src["config"].get("resume_path", ""))
-        v_steps = tk.StringVar(value=str(src["config"].get("steps", "300")))
-        v_lr = tk.StringVar(value=str(src["config"].get("lr", "8e-5")))
-        v_notes = tk.StringVar(value=f"继承「{src['name']}」二训")
-
-        tk.Label(body, text="新任务名称:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_new_name, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=0, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(body, text="续炼方式:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=1, column=0, sticky="w", pady=5)
-        SegmentedSelector(
-            body,
-            variable=v_mode,
-            options=[
-                ("init_from", "🧬 继承权重再微调 (Init-From)", self.accent_purple),
-                ("resume", "⏩ 断点续炼 (Resume)", self.accent_green),
-            ],
-        ).grid(row=1, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=5)
-
-        tk.Label(body, text="权重或断点路径:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=2, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_path, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, font=("Consolas", 8)).grid(row=2, column=1, sticky="ew", padx=(8, 4), pady=4)
-
-        def _pick_path():
-            if v_mode.get() == "resume":
-                p = filedialog.askdirectory(title="选择包含 state.json 与 trainable.safetensors 的断点目录", parent=dlg)
-            else:
-                p = filedialog.askopenfilename(title="选择已有 .safetensors 权重", filetypes=[("Safetensors", "*.safetensors"), ("All", "*.*")], parent=dlg)
-            if p:
-                v_path.set(p)
-
-        FlatButton(body, text="浏览...", bg=self.accent_blue, fg="#11111b", font=(self.font_family, 8, "bold"), padx=10, pady=2, command=_pick_path).grid(row=2, column=2, pady=4)
-
-        tk.Label(body, text="目标步数 / 学习率:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=3, column=0, sticky="w", pady=4)
-        hp_row = tk.Frame(body, bg=self.card_bg)
-        hp_row.grid(row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
-        tk.Entry(hp_row, textvariable=v_steps, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, width=10).pack(side=tk.LEFT, padx=(0, 8))
-        tk.Label(hp_row, text="LR:", bg=self.card_bg, fg=self.text_sub, font=(self.font_family, 8)).pack(side=tk.LEFT)
-        tk.Entry(hp_row, textvariable=v_lr, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, width=12).pack(side=tk.LEFT, padx=(4, 0))
-
-        tk.Label(body, text="备注:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=4, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_notes, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(
-            body,
-            text="说明：将自动锁定源档案的 Algo/Rank/Alpha/DoRA/LoKr 与云端设置，并生成新 LoRA 名与独立 Kaggle Slug。",
-            bg=self.card_bg,
-            fg=self.accent_yellow,
-            font=(self.font_family, 8),
-            wraplength=520,
-            justify=tk.LEFT,
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 6))
-
-        def _create():
-            try:
-                nm = v_new_name.get().strip()
-                if not nm:
-                    messagebox.showerror("名称不能为空", "请填写派生续炼任务名称。", parent=dlg)
-                    return
-                rec = create_continue_task_profile(
-                    pid,
-                    new_name=nm,
-                    train_mode=v_mode.get(),
-                    resume_path=v_path.get(),
-                    steps=v_steps.get(),
-                    lr=v_lr.get(),
-                    notes=v_notes.get(),
-                    profiles_dir=self.profiles_dir,
-                )
-            except Exception as err:
-                messagebox.showerror("创建续炼任务失败", f"派生续炼任务档案时出错：\n{err}", parent=dlg)
-                return
-            dlg.destroy()
-            self.load_profile_by_id(rec["id"])
-
-        btn_bar = tk.Frame(body, bg=self.card_bg)
-        btn_bar.grid(row=6, column=0, columnspan=3, sticky="e", pady=(6, 0))
-        FlatButton(btn_bar, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=4, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        FlatButton(btn_bar, text="创建并载入", bg=self.accent_purple, fg="#11111b", font=(self.font_family, 9, "bold"), padx=14, pady=4, command=_create).pack(side=tk.LEFT)
+        return self.profile_ctrl.open_continue_profile_dialog()
 
     def toggle_pin_selected_profile(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要置顶/取消置顶的档案。")
-            return
-        try:
-            updated = toggle_pin_task_profile(pid, self.profiles_dir)
-            if pid == self.active_profile_id:
-                self._active_profile_record = updated
-            self.refresh_profile_list(select_id=updated["id"])
-            self._update_active_profile_bar()
-        except Exception as err:
-            messagebox.showerror("操作失败", str(err))
+        return self.profile_ctrl.toggle_pin_selected_profile()
 
     def show_selected_profile_diff(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要对比的任务档案。")
-            return
-        rec = load_task_profile(pid, self.profiles_dir)
-        diffs = compute_profile_diff(rec["config"], self._collect_raw_params())
-        if not diffs:
-            messagebox.showinfo("完全一致", f"档案「{rec['name']}」与当前控制台参数完全一致，无差异项。")
-            return
-        lines = [f"档案「{rec['name']}」与当前控制台共有 {len(diffs)} 项差异（左侧=档案保存值，右侧=当前控制台）：\n"]
-        for key, old_v, new_v in diffs:
-            lines.append(f"• {key}:\n    档案: {old_v!r}\n    当前: {new_v!r}")
-        show_text_viewer_dialog(
-            self.root,
-            f"🔍 参数差异对比：{rec['name']}",
-            f"共发现 {len(diffs)} 项不同配置",
-            self.accent_peach,
-            "\n".join(lines),
-            size=(760, 520),
-        )
+        return self.profile_ctrl.show_selected_profile_diff()
 
     def show_selected_profile_json(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要查看 JSON 的任务档案。")
-            return
-        rec = load_task_profile(pid, self.profiles_dir)
-        show_text_viewer_dialog(
-            self.root,
-            f"🧾 任务档案 JSON：{rec['name']}",
-            f"文件路径：{self.profiles_dir / (rec['id'] + '.json')}",
-            self.accent_yellow,
-            json.dumps(rec, indent=2, ensure_ascii=False),
-            size=(760, 540),
-        )
+        return self.profile_ctrl.show_selected_profile_json()
 
     def delete_selected_profile(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要删除的任务档案。")
-            return
-        rec = self._find_cached_profile(pid) or load_task_profile(pid, self.profiles_dir)
-        if not messagebox.askyesno(
-            "确认删除任务档案",
-            f"确定删除任务档案「{rec['name']}」({pid}.json) 吗？\n\n"
-            "安全提示：仅删除该配置档案 JSON 文件，您的本地图集和 output/ 训练成果权重将完整保留。",
-            icon="warning",
-        ):
-            return
-        delete_task_profile(pid, self.profiles_dir)
-        if pid == self.active_profile_id:
-            self.active_profile_id = ""
-            self._active_profile_record = None
-            self._active_profile_snapshot = None
-            self.save_local_config()
-        self.refresh_profile_list()
-        self._update_active_profile_bar()
-        self.monitor.log(f"[任务档案] 已删除配置档案「{rec['name']}」(图集与权重未受影响)\n")
+        return self.profile_ctrl.delete_selected_profile()
 
     def import_profile_dialog(self):
-        src = filedialog.askopenfilename(
-            title="导入任务档案或 local_config.json",
-            filetypes=[("JSON 配置文件", "*.json"), ("所有文件", "*.*")],
-        )
-        if not src:
-            return
-        try:
-            rec = import_task_profile_from_file(Path(src), self.profiles_dir)
-            self.refresh_profile_list(select_id=rec["id"])
-            self.monitor.log(f"[任务档案] 已导入档案「{rec['name']}」(ID={rec['id']})\n")
-            if messagebox.askyesno("导入成功", f"已导入任务档案「{rec['name']}」并过滤敏感字段。\n是否立即载入到控制台？"):
-                self.load_profile_by_id(rec["id"])
-        except Exception as err:
-            messagebox.showerror("导入失败", f"无法解析配置文件：\n{err}")
+        return self.profile_ctrl.import_profile_dialog()
 
     def export_selected_profile_dialog(self):
-        pid = self._get_selected_profile_id()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中要导出的任务档案。")
-            return
-        rec = load_task_profile(pid, self.profiles_dir)
-        portable_choice = messagebox.askyesnocancel(
-            "选择导出模式",
-            f"准备导出任务档案「{rec['name']}」：\n\n"
-            "• 点击【是】：导出【便携分享模板】（自动剥离本机路径、Kaggle/HF/R2 账号与私有仓库名、任务 Slug、历史项目链接及临时外链，保留全部训练与架构超参）\n"
-            "• 点击【否】：导出【完整本机备份】（保留本机路径与非密钥云端配置，仍绝不含 API Key/Token）\n"
-            "• 点击【取消】：中止导出",
-        )
-        if portable_choice is None:
-            return
-        suffix = "_portable" if portable_choice else "_backup"
-        dest = filedialog.asksaveasfilename(
-            title="保存导出的任务档案 JSON",
-            defaultextension=".json",
-            initialfile=f"{rec['id']}{suffix}.json",
-            filetypes=[("JSON 文件", "*.json")],
-        )
-        if not dest:
-            return
-        try:
-            out_fp = export_task_profile_to_file(rec, Path(dest), portable=bool(portable_choice))
-            if portable_choice:
-                exported_obj = json.loads(out_fp.read_text(encoding="utf-8"))
-                findings = audit_profile_privacy(exported_obj)
-                if not findings:
-                    notes_tip = (
-                        "\n\n💡 提示：本机路径与个人链接已自动脱敏；若自定义【备注 notes】写了个人文字描述，分享前请再复核一眼。"
-                        if str(exported_obj.get("notes", "") or "").strip()
-                        else ""
-                    )
-                    messagebox.showinfo(
-                        "导出成功 · 隐私自检通过",
-                        f"任务档案已成功导出至：\n{out_fp}\n\n"
-                        "✅ 隐私脱敏自检通过（0 项本机路径/个人账号/仓库/密钥残留），可安全分享！{notes_tip}",
-                    )
-                else:
-                    messagebox.showwarning(
-                        "导出成功 · 请复核残留字段",
-                        f"任务档案已导出至：\n{out_fp}\n\n⚠️ 自检发现以下待确认项：\n• "
-                        + "\n• ".join(findings[:6]),
-                    )
-            else:
-                messagebox.showinfo("导出成功", f"任务档案已成功导出至：\n{out_fp}")
-        except Exception as err:
-            messagebox.showerror("导出失败", str(err))
+        return self.profile_ctrl.export_selected_profile_dialog()
 
     def open_profiles_folder(self):
-        try:
-            open_in_explorer(str(self.profiles_dir))
-        except Exception as err:
-            messagebox.showerror("打开失败", str(err))
+        return self.profile_ctrl.open_profiles_folder()
 
     def _record_active_profile_kaggle_project(
         self,
@@ -5543,180 +6098,35 @@ class ModernLocalTrainerGUI:
         accelerator: str = "",
         status: str = "PUSHED",
     ):
-        """推送成功后自动将 Kaggle 项目网址记录到当前激活的任务档案。"""
-        if not self.active_profile_id:
-            return
-        try:
-            updated = record_profile_kaggle_project(
-                self.active_profile_id,
-                kernel_id=kernel_id,
-                url=url,
-                lora_name=lora_name,
-                mode=mode,
-                accelerator=accelerator,
-                status=status,
-                profiles_dir=self.profiles_dir,
-            )
-            self._active_profile_record = updated
-            sel_pid = self._get_selected_profile_id() or updated["id"]
-            self.refresh_profile_list(select_id=sel_pid)
-            self._update_active_profile_bar()
-            self.monitor.log(f"[任务档案] 已登记 Kaggle 项目至档案「{updated['name']}」：{kernel_id}\n")
-        except Exception as err:
-            self.monitor.log(f"⚠️ [任务档案] 登记 Kaggle 项目记录失败：{err}\n")
+        return self.profile_ctrl.record_active_profile_kaggle_project(
+            kernel_id=kernel_id,
+            url=url,
+            lora_name=lora_name,
+            mode=mode,
+            accelerator=accelerator,
+            status=status,
+        )
 
     def _remove_active_profile_kaggle_project_if_present(self, kernel_id: str):
-        """云端主动删任务成功后，若当前激活档案包含该记录则同步移除本地条目。"""
-        if not self.active_profile_id:
-            return
-        try:
-            updated, removed = remove_profile_kaggle_project(
-                self.active_profile_id,
-                kernel_id,
-                profiles_dir=self.profiles_dir,
-            )
-            if removed:
-                self._active_profile_record = updated
-                sel_pid = self._get_selected_profile_id() or updated["id"]
-                self.refresh_profile_list(select_id=sel_pid)
-                self._update_active_profile_bar()
-                self.monitor.log(f"[任务档案] 已同步清理本地关联记录：{kernel_id}\n")
-        except Exception:
-            pass
+        return self.profile_ctrl.remove_active_profile_kaggle_project_if_present(kernel_id)
 
     def _get_selected_profile_kaggle_project(self):
-        """返回当前 Tab 5 选中的 (profile_id, project_dict)，未选中则返回 ('', None)。"""
-        pid = self._get_selected_profile_id()
-        if not pid or not hasattr(self, "profile_kproj_tree"):
-            return pid, None
-        sel = self.profile_kproj_tree.selection()
-        if not sel:
-            return pid, None
-        proj = getattr(self, "_profile_kproj_rows", {}).get(str(sel[0]))
-        return pid, proj
+        return self.profile_ctrl.get_selected_profile_kaggle_project()
 
     def open_selected_profile_kaggle_project_url(self):
-        pid, proj = self._get_selected_profile_kaggle_project()
-        if not pid:
-            messagebox.showinfo("提示", "请先选中一份任务档案。")
-            return
-        if not proj:
-            messagebox.showinfo("提示", "请在【关联 Kaggle 训练项目页面】列表中选中一条记录。")
-            return
-        url = str(proj.get("url") or f"https://www.kaggle.com/code/{proj.get('kernel_id', '')}").strip()
-        if url:
-            webbrowser.open(url)
+        return self.profile_ctrl.open_selected_profile_kaggle_project_url()
 
     def copy_selected_profile_kaggle_project_url(self):
-        pid, proj = self._get_selected_profile_kaggle_project()
-        if not pid or not proj:
-            messagebox.showinfo("提示", "请先选中一条 Kaggle 项目记录。")
-            return
-        url = str(proj.get("url") or f"https://www.kaggle.com/code/{proj.get('kernel_id', '')}").strip()
-        try:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(url)
-            self.root.update_idletasks()
-            messagebox.showinfo("已复制网址", f"已将 Kaggle 项目网址复制到剪贴板：\n{url}")
-        except Exception as err:
-            messagebox.showerror("复制失败", str(err))
+        return self.profile_ctrl.copy_selected_profile_kaggle_project_url()
 
     def sync_selected_profile_kaggle_project_to_cloud(self):
-        pid, proj = self._get_selected_profile_kaggle_project()
-        if not pid or not proj:
-            messagebox.showinfo("提示", "请先选中一条 Kaggle 项目记录。")
-            return
-        kid = str(proj.get("kernel_id", "") or "").strip()
-        if "/" in kid:
-            owner, slug = kid.split("/", 1)
-            self.var_kaggle_username.set(owner.strip())
-            self.var_kaggle_kernel_slug.set(slug.strip())
-            self.refresh_cloud_sync_summary()
-            self.select_tab("cloud")
-            self.monitor.log(f"[任务档案] 已将关联 Kaggle 项目 {kid} 同步到【☁️ 云端遥控】页。\n")
+        return self.profile_ctrl.sync_selected_profile_kaggle_project_to_cloud()
 
     def remove_selected_profile_kaggle_project_local(self):
-        """仅移除本地档案中的 Kaggle 项目记录（不调用远端 API，适合已在 Kaggle 网页手工删完项目后清理本地）。"""
-        pid, proj = self._get_selected_profile_kaggle_project()
-        if not pid or not proj:
-            messagebox.showinfo("提示", "请先选中一条要移除的 Kaggle 项目记录。")
-            return
-        kid = proj["kernel_id"]
-        if not messagebox.askyesno(
-            "确认仅删除本地记录",
-            f"确定从当前档案的本地记录中移除 Kaggle 项目 `{kid}` 吗？\n\n"
-            "• 此操作不会联网删除 Kaggle 云端页面（适合你已在 Kaggle 网页端自行删除后清理本地列表）。",
-        ):
-            return
-        try:
-            updated, removed = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
-            if removed:
-                if pid == self.active_profile_id:
-                    self._active_profile_record = updated
-                self.refresh_profile_list(select_id=pid)
-                self._update_active_profile_bar()
-                self.monitor.log(f"[任务档案] 已从档案「{updated['name']}」仅移除本地记录：{kid}\n")
-        except Exception as err:
-            messagebox.showerror("移除失败", str(err))
+        return self.profile_ctrl.remove_selected_profile_kaggle_project_local()
 
     def delete_selected_profile_kaggle_project_remote(self):
-        """从 Kaggle 云端彻底删除选中项目，并同步清理本地档案记录（若云端已是 404 不存在，引导一键清理本地）。"""
-        pid, proj = self._get_selected_profile_kaggle_project()
-        if not pid or not proj:
-            messagebox.showinfo("提示", "请先选中一条要删除的 Kaggle 项目记录。")
-            return
-        kid = proj["kernel_id"]
-        if not read_kaggle_credentials().get("has_key"):
-            messagebox.showwarning("缺少 Kaggle 凭据", "请先在【☁️ 云端遥控】第 1 步导入 kaggle.json 或保存凭据，再执行云端删除。\n若已在网页手工删除，可点击右侧【🧹 仅删本地记录】。")
-            return
-        if not messagebox.askyesno(
-            "⚠️ 高危确认：一键删除云端 + 本地记录",
-            f"确定同时永久删除 Kaggle 云端项目 `{kid}` 与本档案关联记录吗？\n\n"
-            f"网址：{proj.get('url', '')}\n"
-            "• 若仅想清理本地历史，请取消并改点【🧹 仅删本地记录】。",
-            icon="warning",
-            default="no",
-        ):
-            return
-
-        def _worker():
-            log_cb = lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt))
-            ok, msg = delete_kaggle_kernel(kid, cli_info=self._kaggle_cli_info, on_log=log_cb)
-
-            def _after():
-                if ok:
-                    try:
-                        updated, _ = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
-                        if pid == self.active_profile_id:
-                            self._active_profile_record = updated
-                        self.refresh_profile_list(select_id=pid)
-                        self._update_active_profile_bar()
-                    except Exception:
-                        pass
-                    self.var_cloud_job_status.set(f"🗑️ {msg}")
-                    messagebox.showinfo("云端与本地均已删除", f"{msg}\n\n已同步清理本地档案中的该条关联记录。")
-                else:
-                    lower_m = (msg or "").lower()
-                    if "未找到" in msg or "404" in lower_m or "not found" in lower_m:
-                        if messagebox.askyesno(
-                            "云端项目已不存在",
-                            f"Kaggle 云端未找到项目 `{kid}`（可能你之前已在网页端删除）。\n\n是否立即将该记录从本地档案中清理？",
-                        ):
-                            try:
-                                updated, _ = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
-                                if pid == self.active_profile_id:
-                                    self._active_profile_record = updated
-                                self.refresh_profile_list(select_id=pid)
-                                self._update_active_profile_bar()
-                            except Exception as err:
-                                messagebox.showerror("清理本地失败", str(err))
-                    else:
-                        self.var_cloud_job_status.set("🔴 删除云端任务失败，请查看右侧日志")
-                        messagebox.showerror("删除云端项目失败", msg)
-
-            self._enqueue_ui(_after)
-
-        self._run_cloud_worker(f"🗑️ 正在删除 Kaggle 云端项目 {kid}...", _worker)
+        return self.profile_ctrl.delete_selected_profile_kaggle_project_remote()
 
 
 class _NullStdStream(io.TextIOBase):
@@ -5758,10 +6168,10 @@ def run_gui():
         root = tk.Tk()
         # 隐藏至首次布局与样式计算完毕后再显示，消除冷启动白屏闪烁
         root.withdraw()
-        ModernLocalTrainerGUI(root)
+        gui = ModernLocalTrainerGUI(root)
         root.update_idletasks()
         root.deiconify()
-        apply_windows_dark_titlebar(root)
+        apply_windows_titlebar_theme(root, gui.ui_theme)
         root.mainloop()
     except Exception:
         crash_log = PROJECT_ROOT / "workspace" / "gui_crash.log"

@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-    一键构建 Windows 原生 EXE 与纯净可分发便携压缩包 MOSS_LoRA_Trainer_v<VER>_Windows.zip，并生成双条目 SHA256SUMS.txt。
+    一键构建 Windows 原生 EXE 与纯净可分发便携压缩包 Lohnaz_Trainer_v<VER>_Windows.zip，并生成 SHA256SUMS.txt。
 .DESCRIPTION
-    自动调用 build_exe.ps1 编译最新 MOSS_LoRA_Trainer.exe，随后按纯净清单剔除开发机私有配置
-    (local_config.json / task_profiles / .kaggle / workspace / output / models / venv / runtime / KohakuMossTrainer / .git)，
+    自动调用 build_exe.ps1 编译最新 Lohnaz_Trainer.exe（及兼容副本 MOSS_LoRA_Trainer.exe），随后按纯净清单剔除开发机私有配置
+    (local_config.json / task_profiles / .kaggle / workspace / output / models / venv / runtime / logs / KohakuMossTrainer / Fizgig / .git)，
     确保发给其他 Windows PC 解压双击即可使用。
 #>
 param(
@@ -14,16 +14,17 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VersionFile = Join-Path $ProjectRoot "VERSION"
 $Version = (Get-Content $VersionFile -Raw -Encoding UTF8).Trim()
-if (-not $Version) { $Version = "1.10.7" }
+if (-not $Version) { $Version = "2.0.0" }
 
 $BuildScript = Join-Path $PSScriptRoot "build_exe.ps1"
 & $BuildScript -CreateDesktopShortcut:$CreateDesktopShortcut
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$ExePath = Join-Path $ProjectRoot "MOSS_LoRA_Trainer.exe"
-$ZipName = "MOSS_LoRA_Trainer_v${Version}_Windows.zip"
+$ExePath = Join-Path $ProjectRoot "Lohnaz_Trainer.exe"
+$LegacyExePath = Join-Path $ProjectRoot "MOSS_LoRA_Trainer.exe"
+$ZipName = "Lohnaz_Trainer_v${Version}_Windows.zip"
 $ZipPath = Join-Path $ProjectRoot $ZipName
-$StageDir = Join-Path $ProjectRoot "workspace\_release_stage\MOSS_LoRA_Trainer_v${Version}"
+$StageDir = Join-Path $ProjectRoot "workspace\_release_stage\Lohnaz_Trainer_v${Version}"
 $ChecksumFile = Join-Path $ProjectRoot "SHA256SUMS.txt"
 
 if (Test-Path (Join-Path $ProjectRoot "workspace\_release_stage")) {
@@ -31,7 +32,7 @@ if (Test-Path (Join-Path $ProjectRoot "workspace\_release_stage")) {
 }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
-# 显式排除私有数据、大型模型、构建缓存与临时包
+# 显式排除私有数据、大型模型、引擎源码缓存、运行日志与临时包
 $ExcludedTop = @(
     ".git",
     "__pycache__",
@@ -46,7 +47,9 @@ $ExcludedTop = @(
     "dataset",
     "runs",
     "checkpoints",
+    "logs",
     "KohakuMossTrainer",
+    "Fizgig",
     "task_profiles",
     "local_config.json",
     "kaggle.json",
@@ -58,7 +61,7 @@ $ExcludedTop = @(
 Get-ChildItem -Path $ProjectRoot -Force | ForEach-Object {
     $name = $_.Name
     if ($ExcludedTop -contains $name) { return }
-    if ($name -like "MOSS_LoRA_Trainer_*_Windows.zip") { return }
+    if ($name -like "Lohnaz_Trainer_*_Windows.zip" -or $name -like "MOSS_LoRA_Trainer_*_Windows.zip") { return }
     if ($name -like "*.safetensors" -or $name -like "*.zip" -or $name -like "*.log") { return }
 
     $dst = Join-Path $StageDir $name
@@ -72,7 +75,7 @@ Get-ChildItem -Path $ProjectRoot -Force | ForEach-Object {
 }
 
 # 确保纯净包自带空的标准落盘目录结构
-foreach ($emptySub in @("models\diffusion_models", "models\text_encoders", "models\vae", "dataset", "output", "KohakuMossTrainer")) {
+foreach ($emptySub in @("models\diffusion_models", "models\text_encoders", "models\vae", "models\loras", "dataset", "output", "KohakuMossTrainer", "Fizgig")) {
     New-Item -ItemType Directory -Path (Join-Path $StageDir $emptySub) -Force | Out-Null
 }
 
@@ -83,8 +86,9 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 Remove-Item -Path (Join-Path $ProjectRoot "workspace\_release_stage") -Recurse -Force -ErrorAction SilentlyContinue
 
 $ShaExe = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ShaLegacy = (Get-FileHash -Path $LegacyExePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $ShaZip = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$SumText = "$ShaExe  MOSS_LoRA_Trainer.exe`n$ShaZip  $ZipName`n"
+$SumText = "$ShaExe  Lohnaz_Trainer.exe`n$ShaLegacy  MOSS_LoRA_Trainer.exe`n$ShaZip  $ZipName`n"
 [System.IO.File]::WriteAllText($ChecksumFile, $SumText, (New-Object System.Text.UTF8Encoding($false)))
 
 $ZipKB = [math]::Round((Get-Item $ZipPath).Length / 1024, 1)
@@ -92,4 +96,4 @@ Write-Host ""
 Write-Host "[发行包] 已生成纯净 Windows 便携包: $ZipPath ($ZipKB KB)" -ForegroundColor Green
 Write-Host "         SHA-256 (ZIP): $ShaZip" -ForegroundColor DarkGray
 Write-Host "         SHA-256 (EXE): $ShaExe" -ForegroundColor DarkGray
-Write-Host "[校验] 已写入双条目校验和文件: $ChecksumFile" -ForegroundColor Green
+Write-Host "[校验] 已写入三条目校验和文件: $ChecksumFile" -ForegroundColor Green

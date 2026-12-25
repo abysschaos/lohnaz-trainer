@@ -100,11 +100,24 @@ def build_profiles_tab(parent, app) -> ScrollableFrame:
         command=app.refresh_profile_list,
     ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+    tk.Label(comp_row, text="模型:", bg=c["bg_dark"], fg=c["text_main"], font=(c["font_family"], 8)).pack(
+        side=tk.LEFT, padx=(8, 4)
+    )
+    app.cb_profile_family_filter = ttk.Combobox(
+        comp_row,
+        textvariable=app.var_profile_family_filter,
+        values=["全部模型", "moss", "anima", "krea2", "qwen21"],
+        state="readonly",
+        width=11,
+    )
+    app.cb_profile_family_filter.pack(side=tk.LEFT)
+    app.cb_profile_family_filter.bind("<<ComboboxSelected>>", lambda _e: app.refresh_profile_list())
+
     action_bar = tk.Frame(hdr_card, bg=c["bg_dark"])
     action_bar.pack(fill=tk.X)
     for text, bg, fg, cmd in (
-        ("➕ 新建任务档案", c["accent_green"], "#11111b", lambda: app.open_create_profile_dialog("current")),
-        ("💾 保存当前参数", c["accent_blue"], "#11111b", app.save_active_profile),
+        ("➕ 新建任务档案", c["accent_green"], c["on_accent"], lambda: app.open_create_profile_dialog("current")),
+        ("💾 保存当前参数", c["accent_blue"], c["on_accent"], app.save_active_profile),
         ("📥 导入 JSON", c["input_bg"], c["accent_yellow"], app.import_profile_dialog),
         ("📤 导出模板", c["input_bg"], c["accent_peach"], app.export_selected_profile_dialog),
         ("📂 打开档案目录", c["input_bg"], c["text_main"], app.open_profiles_folder),
@@ -169,7 +182,7 @@ def build_profiles_tab(parent, app) -> ScrollableFrame:
     row_ops1 = tk.Frame(list_card, bg=c["bg_dark"])
     row_ops1.pack(fill=tk.X, pady=(0, 4))
     for text, bg, fg, cmd in (
-        ("▶ 载入到控制台", c["accent_blue"], "#11111b", app.load_selected_profile),
+        ("▶ 载入到控制台", c["accent_blue"], c["on_accent"], app.load_selected_profile),
         ("💾 用当前参数覆盖", c["input_bg"], c["accent_green"], app.save_current_to_selected_profile),
         ("📋 复制副本", c["input_bg"], c["text_main"], app.duplicate_selected_profile),
         ("🔁 派生续炼任务", c["input_bg"], c["accent_purple"], app.open_continue_profile_dialog),
@@ -191,7 +204,7 @@ def build_profiles_tab(parent, app) -> ScrollableFrame:
         ("✏️ 重命名 / 备注", c["input_bg"], c["accent_blue"], app.open_edit_profile_meta_dialog),
         ("⭐ 置顶 / 取消", c["input_bg"], c["accent_yellow"], app.toggle_pin_selected_profile),
         ("🔍 对比当前差异", c["input_bg"], c["accent_peach"], app.show_selected_profile_diff),
-        ("🗑️ 删除档案", "#4a222b", c["accent_red"], app.delete_selected_profile),
+        ("🗑️ 删除档案", c["danger_bg"], c["accent_red"], app.delete_selected_profile),
     ):
         FlatButton(
             row_ops2,
@@ -251,10 +264,10 @@ def build_profiles_tab(parent, app) -> ScrollableFrame:
     kproj_ops = tk.Frame(kproj_card, bg=c["bg_dark"])
     kproj_ops.pack(fill=tk.X)
     for text, bg, fg, cmd in (
-        ("🌐 打开项目网页", c["accent_blue"], "#11111b", app.open_selected_profile_kaggle_project_url),
+        ("🌐 打开项目网页", c["accent_blue"], c["on_accent"], app.open_selected_profile_kaggle_project_url),
         ("📋 复制网址", c["input_bg"], c["text_main"], app.copy_selected_profile_kaggle_project_url),
         ("🔄 载入到云端页", c["input_bg"], c["accent_green"], app.sync_selected_profile_kaggle_project_to_cloud),
-        ("💥 删除云端 + 本地", "#4a222b", c["accent_red"], app.delete_selected_profile_kaggle_project_remote),
+        ("💥 删除云端 + 本地", c["danger_bg"], c["accent_red"], app.delete_selected_profile_kaggle_project_remote),
         ("🧹 仅删本地记录", c["input_bg"], c["accent_yellow"], app.remove_selected_profile_kaggle_project_local),
     ):
         FlatButton(

@@ -594,12 +594,12 @@ class ExternalUrlFlowTests(unittest.TestCase):
             self.assertEqual(payload.get("dataset_url"), expected)
 
         fake_cli = {"found": True, "cmd": ["kaggle"], "exe_path": "kaggle", "version": "2.2.5", "source": "test"}
-        cancel_stdout = 'norrisgavincortni/moss-train-d1a has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"\n'
+        cancel_stdout = 'demo_user/moss-train-d1a has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"\n'
         with (
             mock.patch("core.kaggle_bridge.subprocess.run", return_value=mock.Mock(returncode=0, stdout=cancel_stdout, stderr="")),
             mock.patch("core.kaggle_bridge._probe_kernel_failure_message", return_value="Canceled by backend."),
         ):
-            st = fetch_kaggle_kernel_status("norrisgavincortni/moss-train-d1a", cli_info=fake_cli)
+            st = fetch_kaggle_kernel_status("demo_user/moss-train-d1a", cli_info=fake_cli)
         self.assertEqual(st["state"], "cancel")
         self.assertEqual(st["failure_message"], "Canceled by backend.")
         self.assertIn("Canceled by backend.", st["label"])

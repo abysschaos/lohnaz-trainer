@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .config_store import PROJECT_ROOT, SUPPORTED_IMAGE_EXTS, resolve_cli_python
 from .trainer_runner import NO_WINDOW, force_kill_process_tree
+from .wheel_cache import download_file_resumable, format_bytes_human, prefetch_wheels_resumable
 
 KAGGLE_CONFIG_DIR = Path.home() / ".kaggle"
 KAGGLE_JSON_PATH = KAGGLE_CONFIG_DIR / "kaggle.json"
@@ -520,14 +521,66 @@ def _stream_subprocess(
     return rc, combined_text
 
 
-def install_kaggle_cli(on_log=None) -> tuple:
-    """自动通过系统 Python 用户目录（或兜底环境）安装官方 kaggle CLI。"""
+def _prefetch_user_pkg_wheels(
+    specs: list,
+    *,
+    stage_title: str,
+    on_log=None,
+    on_progress=None,
+    cancel_event=None,
+) -> tuple:
+    """共享辅函：优先通过 .part 断点预缓存 PyPI wheel，返回 (extra_pip_args, cancelled_msg_or_none)。"""
+    if _is_cancelled(cancel_event):
+        return [], "用户已取消安装（已保留 .part 断点，下次将自动续传）。"
+    cache_dir = PROJECT_ROOT / "runtime" / "wheel_cache"
+    try:
+        prefetch_res = prefetch_wheels_resumable(
+            specs,
+            cache_dir=cache_dir,
+            proxy_url=detect_system_proxy_url(),
+            stage_title=stage_title,
+            on_log=on_log,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+        if prefetch_res.get("wheels"):
+            return ["--find-links", str(cache_dir)], None
+    except Exception as err:
+        if _is_cancelled(cancel_event) or "取消" in str(err):
+            return [], str(err)
+        if on_log:
+            on_log(f"  ↳ 预缓存跳过，回退在线 pip 安装 ({err})\n")
+    return [], None
+
+
+def install_kaggle_cli(on_log=None, on_progress=None, cancel_event=None) -> tuple:
+    """自动通过系统 Python 用户目录（或兜底环境）断点下载并安装官方 kaggle CLI。"""
+    extra_args, cancel_msg = _prefetch_user_pkg_wheels(
+        ["kaggle"],
+        stage_title="正在断点下载 Kaggle CLI 依赖",
+        on_log=on_log,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+    )
+    if cancel_msg:
+        return False, cancel_msg
+
     py_cmd = _resolve_pip_python_for_kaggle()
-    pip_cmd = [*py_cmd, "-m", "pip", "install", "--user", "-U", "kaggle"]
+    pip_cmd = [*py_cmd, "-m", "pip", "install", "--user", "-U", *extra_args, "kaggle"]
+    if on_progress:
+        on_progress({
+            "stage": "正在通过 pip 安装 Kaggle CLI...",
+            "detail": " ".join(pip_cmd),
+            "downloaded": 0,
+            "total": 0,
+            "byte_label": "已下载/写入",
+        })
     if on_log:
         on_log(f"[Kaggle CLI] 正在安装官方工具：{' '.join(pip_cmd)}\n")
     try:
-        rc, out = _stream_subprocess(pip_cmd, PROJECT_ROOT, on_log=on_log)
+        rc, out = _stream_subprocess(pip_cmd, PROJECT_ROOT, on_log=on_log, cancel_event=cancel_event)
+        if rc == -99 or _is_cancelled(cancel_event):
+            return False, "用户已取消安装（已保留 .part 断点，下次将自动续传）。"
         if rc != 0:
             return False, f"安装返回非零退出码 ({rc})，请检查网络或手动执行 pip install kaggle。"
         cli = find_kaggle_cli()
@@ -704,8 +757,81 @@ def sanitize_external_dataset_url(raw_url: str) -> str:
 
 
 def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) -> dict:
-    """将本地 Tab 1~3 清洗参数与云端算力选项映射为与 train_moss.py 完全一致的配置载荷。"""
+    """将本地 Tab 1~3 清洗参数与云端算力选项映射为与 train_moss.py / train_fizgig_cloud.py 一致的配置载荷。"""
     opts = cloud_opts or {}
+    eng_id = str(opts.get("engine") or cleaned_params.get("engine") or "kohaku").strip().lower()
+    if eng_id == "fizgig":
+        acc = (opts.get("accelerator") or "NvidiaTeslaT4").strip()
+        gpus_val = "auto" if acc == "NvidiaTeslaT4" else "1"
+        fam = str(opts.get("model_family") or cleaned_params.get("model_family") or "anima").strip().lower()
+        if fam not in ("anima", "krea2"):
+            fam = "anima"
+        raw_max_min = opts.get("max_run_minutes", 540)
+        max_run_minutes = (
+            540
+            if (raw_max_min is None or str(raw_max_min).strip() == "")
+            else max(0, int(float(str(raw_max_min).strip())))
+        )
+        try:
+            res_int = max(256, int(cleaned_params.get("resolution", 1024 if fam == "anima" else 896)))
+        except Exception:
+            res_int = 1024 if fam == "anima" else 896
+        prec = str(cleaned_params.get("precision") or ("bf16" if fam == "anima" else "nf4")).strip().lower()
+        if prec == "fp8":
+            prec = "bf16" if fam == "anima" else "nf4"
+        payload = {
+            "engine": "fizgig",
+            "model_family": fam,
+            "lora_name": str(cleaned_params.get("lora_name") or f"my_{fam}_lora").strip(),
+            "trigger_word": str(cleaned_params.get("trigger_word") or "").strip(),
+            "repeats": max(1, int(cleaned_params.get("repeats", 1) or 1)),
+            "epochs": max(1, int(cleaned_params.get("epochs", 12) or 12)),
+            "steps": max(0, int(cleaned_params.get("steps", 0) or 0)),
+            "save_every": max(1, int(cleaned_params.get("save_every", 2) or 2)),
+            "rank": max(1, int(cleaned_params.get("rank", 16) or 16)),
+            "alpha": float(cleaned_params.get("alpha", cleaned_params.get("rank", 16)) or 16.0),
+            "algo": str(cleaned_params.get("algo", "lora") or "lora").strip().lower(),
+            "lokr_factor": max(1, int(cleaned_params.get("lokr_factor", 8) or 8)),
+            "lr": str(cleaned_params.get("lr", "1e-4" if fam == "anima" else "8e-5")).strip(),
+            "optimizer": str(cleaned_params.get("optimizer", "adamw") or "adamw").strip().lower(),
+            "lr_scheduler": str(cleaned_params.get("lr_scheduler", "constant") or "constant").strip().lower(),
+            "warmup_steps": max(0, int(cleaned_params.get("warmup_steps", 0) or 0)),
+            "grad_acc": max(1, int(cleaned_params.get("grad_acc", 1) or 1)),
+            "ema": str(cleaned_params.get("ema", "0.98") or "0.98").strip(),
+            "precision": prec,
+            "resolution": res_int,
+            "seed": int(cleaned_params.get("seed", 42) or 42),
+            "compile_mode": str(cleaned_params.get("compile_mode", "off") or "off").strip().lower(),
+            "blocks_swap": int(cleaned_params.get("blocks_swap", -1) if cleaned_params.get("blocks_swap") is not None else -1),
+            "sample_every": max(0, int(cleaned_params.get("sample_every", 0) or 0)),
+            "sample_prompt": str(cleaned_params.get("sample_prompt") or "").strip(),
+            "gpus": gpus_val,
+            "active_gpus": 2 if acc == "NvidiaTeslaT4" else 1,
+            "max_run_minutes": max_run_minutes,
+            "keep_cloud_resume": bool(opts.get("keep_cloud_resume", False)),
+            "fizgig_ref": str(opts.get("fizgig_ref") or "v8.9.6").strip() or "v8.9.6",
+            "dataset_source": str(opts.get("dataset_source", "local") or "local").strip().lower(),
+        }
+        ds_source = payload["dataset_source"]
+        if ds_source == "hf":
+            hf_repo = normalize_hf_dataset_repo(str(opts.get("hf_dataset_repo", "")))
+            if hf_repo:
+                payload["hf_dataset_repo"] = hf_repo
+                payload["hf_dataset_subdir"] = str(opts.get("hf_dataset_subdir", "") or "").strip().strip("/")
+                payload["hf_dataset_revision"] = str(opts.get("hf_dataset_revision", "main") or "main").strip() or "main"
+                hf_tok = str(opts.get("hf_token", "") or "").strip()
+                if hf_tok:
+                    payload["hf_token"] = hf_tok
+        elif ds_source == "url":
+            ds_url = sanitize_external_dataset_url(opts.get("dataset_url", ""))
+            if ds_url:
+                payload["dataset_url"] = ds_url
+        elif ds_source == "r2":
+            ds_url = str(opts.get("dataset_url", "") or "").strip()
+            if ds_url:
+                payload["dataset_url"] = ds_url
+        return payload
+
     acc = (opts.get("accelerator") or "NvidiaTeslaT4").strip()
     variant = (opts.get("variant") or "heal").strip().lower()
     if variant not in ("heal", "base", "sft"):
@@ -1286,6 +1412,7 @@ def upload_kaggle_dataset(
     try:
         if cancel_event is not None and cancel_event.is_set():
             return False, "已由用户手动停止上传。"
+        stage_dir = Path(stage_dir).resolve()
         cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
         if not cli.get("found"):
             return False, "未找到 Kaggle CLI，请先安装并配置凭证。"
@@ -1747,14 +1874,34 @@ def upload_external_dataset(
                 pass
 
 
-def install_hf_hub_package(on_log=None) -> tuple:
-    """零侵入 ComfyUI 地优先往系统独立 Python 或项目隔离层补装 huggingface_hub。"""
+def install_hf_hub_package(on_log=None, on_progress=None, cancel_event=None) -> tuple:
+    """零侵入 ComfyUI 地优先往系统独立 Python 或项目隔离层断点预缓存并补装 huggingface_hub。"""
+    extra_args, cancel_msg = _prefetch_user_pkg_wheels(
+        ["huggingface_hub>=0.23.0"],
+        stage_title="正在断点下载 huggingface_hub",
+        on_log=on_log,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+    )
+    if cancel_msg:
+        return False, cancel_msg
+
     py_cmd = _resolve_pip_python_for_kaggle()
-    cmd = [*py_cmd, "-m", "pip", "install", "--user", "-U", "huggingface_hub>=0.23.0"]
+    cmd = [*py_cmd, "-m", "pip", "install", "--user", "-U", *extra_args, "huggingface_hub>=0.23.0"]
+    if on_progress:
+        on_progress({
+            "stage": "正在通过 pip 安装 huggingface_hub...",
+            "detail": " ".join(cmd),
+            "downloaded": 0,
+            "total": 0,
+            "byte_label": "已下载/写入",
+        })
     if on_log:
         on_log(f"[HF Hub] 正在自动补装 huggingface_hub：{' '.join(cmd)}\n")
     try:
-        rc, out = _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log)
+        rc, out = _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log, cancel_event=cancel_event)
+        if rc == -99 or _is_cancelled(cancel_event):
+            return False, "用户已取消安装（已保留 .part 断点，下次将自动续传）。"
         if rc == 0:
             return True, "huggingface_hub 安装成功！"
         return False, f"安装失败（退出码 {rc}）：{out[-200:]}"
@@ -2521,14 +2668,19 @@ def upload_dataset_to_cloudflare_r2(
                 pass
 
 
-def inject_cloud_config_into_train_moss(source_script: Path, config_payload: dict) -> str:
-    """将 GUI 超参数载荷安全注入 train_moss.py 的 CLOUD_GUI_CONFIG_JSON 占位符。"""
+def inject_cloud_config_into_script(source_script: Path, config_payload: dict) -> str:
+    """将 GUI 超参数载荷安全注入云端单文件脚本（train_moss.py / train_fizgig_cloud.py）的 CLOUD_GUI_CONFIG_JSON 占位符。"""
     src_text = Path(source_script).read_text(encoding="utf-8")
     marker = "CLOUD_GUI_CONFIG_JSON = None"
     if marker not in src_text:
-        raise RuntimeError(f"脚本 {source_script} 中缺少 '{marker}' 注入锚点，请先同步最新 train_moss.py。")
+        raise RuntimeError(f"脚本 {source_script} 中缺少 '{marker}' 注入锚点，请先同步最新云端训练脚本。")
     serialized = json.dumps(config_payload, ensure_ascii=False)
     return src_text.replace(marker, f"CLOUD_GUI_CONFIG_JSON = {repr(serialized)}", 1)
+
+
+def inject_cloud_config_into_train_moss(source_script: Path, config_payload: dict) -> str:
+    """向后兼容别名：注入 train_moss.py 的 CLOUD_GUI_CONFIG_JSON 占位符。"""
+    return inject_cloud_config_into_script(source_script, config_payload)
 
 
 def _prepare_kernel_stage_dir(
@@ -2539,11 +2691,15 @@ def _prepare_kernel_stage_dir(
     kernel_slug: str,
     stage_root: Path = None,
 ) -> tuple:
-    """共享组装内核暂存目录、注入版 train_moss.py 源码与公共元数据字段。"""
+    """共享组装内核暂存目录、注入版云端训练脚本源码与公共元数据字段。"""
     user = (username or "").strip()
     if not user:
         raise ValueError("Kaggle 用户名不能为空。")
-    slug = sanitize_kaggle_slug(kernel_slug, prefix="moss-train")
+    payload = build_cloud_config_payload(cleaned_params, cloud_opts)
+    is_fizgig = payload.get("engine") == "fizgig"
+    script_name = "train_fizgig_cloud.py" if is_fizgig else "train_moss.py"
+    slug_prefix = f"fizgig-{payload.get('model_family', 'anima')}-train" if is_fizgig else "moss-train"
+    slug = sanitize_kaggle_slug(kernel_slug, prefix=slug_prefix)
 
     root = Path(stage_root) if stage_root else (PROJECT_ROOT / "workspace" / "kaggle_kernel_stage")
     root.mkdir(parents=True, exist_ok=True)
@@ -2555,8 +2711,7 @@ def _prepare_kernel_stage_dir(
         shutil.rmtree(stage_dir, ignore_errors=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    payload = build_cloud_config_payload(cleaned_params, cloud_opts)
-    injected_code = inject_cloud_config_into_train_moss(PROJECT_ROOT / "train_moss.py", payload)
+    injected_code = inject_cloud_config_into_script(PROJECT_ROOT / script_name, payload)
 
     acc = (cloud_opts.get("accelerator") or "NvidiaTeslaT4").strip()
     ds_source = str(cloud_opts.get("dataset_source", "local") or "local").strip().lower()
@@ -2564,7 +2719,7 @@ def _prepare_kernel_stage_dir(
     meta = {
         "id": f"{user}/{slug}",
         "title": slug,
-        "code_file": "train_moss.py",
+        "code_file": script_name,
         "language": "python",
         "kernel_type": "script",
         "is_private": "true",
@@ -2592,7 +2747,8 @@ def stage_kernel_bundle(
     stage_dir, user, slug, payload, injected_code, meta = _prepare_kernel_stage_dir(
         cleaned_params, cloud_opts, username, dataset_id, kernel_slug, stage_root=stage_root
     )
-    (stage_dir / "train_moss.py").write_text(injected_code, encoding="utf-8")
+    script_name = meta["code_file"]
+    (stage_dir / script_name).write_text(injected_code, encoding="utf-8")
     (stage_dir / "kernel-metadata.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -2608,24 +2764,40 @@ def stage_interactive_notebook_bundle(
     kernel_slug: str,
     stage_root: Path = None,
 ) -> tuple:
-    """组装面向 `--no-run` 快速保存的自包含交互式 `.ipynb` 暂存包，可在 Kaggle 编辑器内点击 Edit 后直接 Run All 绕过后台批处理队列。"""
+    """组装面向 `--no-run` 快速保存的自包含交互式 `.ipynb` 暂存包，支持 Kohaku 与 Fizgig 双引擎路由。"""
     stage_dir, user, slug, payload, injected_code, meta = _prepare_kernel_stage_dir(
         cleaned_params, cloud_opts, username, dataset_id, kernel_slug, stage_root=stage_root
     )
     lora_name = payload["lora_name"]
+    is_fizgig = payload.get("engine") == "fizgig"
+    script_name = meta["code_file"]
     ds_source = str(cloud_opts.get("dataset_source", "local") or "local").strip().lower()
-    payload_cell = f"%%writefile /kaggle/working/train_moss.py\n{injected_code}"
-    summary_line = (
-        f"lora={lora_name} | steps={payload['steps']} | lr={payload['lr']} "
-        f"| res={payload['resolution']} | algo={payload['algo']} | src={ds_source}"
-    )
+    payload_cell = f"%%writefile /kaggle/working/{script_name}\n{injected_code}"
+    if is_fizgig:
+        fam = payload.get("model_family", "anima")
+        summary_line = (
+            f"engine=fizgig | family={fam} | lora={lora_name} | epochs={payload['epochs']} | "
+            f"lr={payload['lr']} | prec={payload['precision']} | res={payload['resolution']} | src={ds_source}"
+        )
+        title_md = f"# Fizgig ({fam}) LoRA Interactive Runner (`{lora_name}`)\n\n"
+        start_label = f"Fizgig ({fam}) LoRA training"
+        nb_filename = f"train_fizgig_{fam}_interactive.ipynb"
+    else:
+        summary_line = (
+            f"lora={lora_name} | steps={payload['steps']} | lr={payload['lr']} "
+            f"| res={payload['resolution']} | algo={payload['algo']} | src={ds_source}"
+        )
+        title_md = f"# MOSS-Image LoRA Interactive Runner (`{lora_name}`)\n\n"
+        start_label = "MOSS LoRA training"
+        nb_filename = "train_moss_interactive.ipynb"
+
     runner_cell = (
         "import pathlib, subprocess, sys\n\n"
-        "script_path = pathlib.Path('/kaggle/working/train_moss.py')\n"
+        f"script_path = pathlib.Path('/kaggle/working/{script_name}')\n"
         "if not script_path.is_file():\n"
-        "    raise FileNotFoundError('请点击顶部 Run All（或先运行上一个 %%writefile 隐藏单元）以生成 /kaggle/working/train_moss.py')\n\n"
+        f"    raise FileNotFoundError('请点击顶部 Run All（或先运行上一个 %%writefile 隐藏单元）以生成 /kaggle/working/{script_name}')\n\n"
         f"print('>>> 配置摘要: ' + {json.dumps(summary_line, ensure_ascii=False)}, flush=True)\n"
-        "print(f'>>> Starting interactive MOSS LoRA training ({script_path})...', flush=True)\n"
+        f"print(f'>>> Starting interactive {start_label} ({{script_path}})...', flush=True)\n"
         "proc = subprocess.Popen(\n"
         "    [sys.executable, '-u', str(script_path)],\n"
         "    stdout=subprocess.PIPE,\n"
@@ -2640,7 +2812,7 @@ def stage_interactive_notebook_bundle(
         "        print(line, end='', flush=True)\n"
         "rc = proc.wait()\n"
         "if rc != 0:\n"
-        "    raise RuntimeError(f'train_moss.py exited with code {rc}')\n"
+        f"    raise RuntimeError(f'{script_name} exited with code {{rc}}')\n"
     )
     download_cell = (
         "from pathlib import Path\n"
@@ -2658,7 +2830,7 @@ def stage_interactive_notebook_bundle(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    f"# MOSS-Image LoRA Interactive Runner (`{lora_name}`)\n\n"
+                    title_md +
                     "0. 如果页面右上角显示黑色 **`Edit`** 按钮且右侧显示 `Runtime: 9s` / `In [ ]:`，说明快速保存已成功（尚未开始训练，并非出错）——请先点右上角 **`Edit`** 进入编辑器！\n"
                     "1. 先确认左下角 **`View Active Events`** 中没有其它占用 GPU 的运行/排队会话；\n"
                     "2. 确认右侧 **Settings -> Accelerator = GPU T4 x2** 且 **Internet = ON**；\n"
@@ -2694,7 +2866,7 @@ def stage_interactive_notebook_bundle(
         "nbformat": 4,
         "nbformat_minor": 4,
     }
-    nb_file = stage_dir / "train_moss_interactive.ipynb"
+    nb_file = stage_dir / nb_filename
     nb_file.write_text(json.dumps(nb_obj, indent=1, ensure_ascii=False), encoding="utf-8")
 
     meta["code_file"] = nb_file.name
@@ -3027,6 +3199,7 @@ def push_kaggle_kernel(
     """将阶段化后的训练内核推送至 Kaggle 云端队列或 Quick-Save 为交互式 Notebook（含断链重试、curl 容灾与取消强杀）。"""
     if _is_cancelled(cancel_event):
         return False, "", "已由用户手动停止云端推送。"
+    stage_dir = Path(stage_dir).resolve()
     cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
     if not cli.get("found"):
         return False, "", "未找到 Kaggle CLI，请先安装并配置凭证。"
@@ -3179,7 +3352,11 @@ def _probe_kernel_failure_message(kernel_id: str, cli: dict, env: dict) -> str:
             creationflags=NO_WINDOW,
         )
         if res.returncode == 0:
-            lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            lines = [
+                ln.strip()
+                for ln in (res.stdout or "").splitlines()
+                if ln.strip() and not ln.strip().lower().startswith("warning: looks like you're using an outdated")
+            ]
             return lines[-1][:240] if lines else ""
     except Exception:
         pass
@@ -3539,7 +3716,7 @@ def _classify_kaggle_adapter_dest_name(filename: str, lora_name: str, step_num: 
     if not lname.endswith(".safetensors"):
         return None
     if (
-        lname == "ema.safetensors"
+        lname in ("ema.safetensors", "lora.safetensors", "model.safetensors", "start.safetensors", "theirs.safetensors")
         or lname.startswith("optim")
         or lname.startswith("rng_")
         or lname.endswith("_optim.safetensors")
@@ -3560,6 +3737,13 @@ def _classify_kaggle_adapter_dest_name(filename: str, lora_name: str, step_num: 
         return f"{lora_name}_step{step_num:06d}-comfy.safetensors" if step_num > 0 else f"{lora_name}-comfy.safetensors"
     if "-lycoris" in lname or stem_low.endswith("_lycoris"):
         return f"{lora_name}_step{step_num:06d}-lycoris.safetensors" if step_num > 0 else f"{lora_name}-lycoris.safetensors"
+    if lora_name:
+        ln_low = str(lora_name).strip().lower()
+        if lname == f"{ln_low}.safetensors":
+            return f"{lora_name}-comfy.safetensors"
+        m_fiz_ep = re.match(rf"^{re.escape(ln_low)}-(\d{{6}})\.safetensors$", lname)
+        if m_fiz_ep:
+            return f"{lora_name}-epoch{int(m_fiz_ep.group(1)):04d}-comfy.safetensors"
     return None
 
 
@@ -3595,13 +3779,15 @@ def extract_kaggle_outputs_from_dir(
         if not extra.is_file() or _is_under_dir(extra, lora_out_dir):
             continue
         lname = extra.name.lower()
-        if lname.endswith(".kaggle-partial") or lname.endswith(".zip"):
+        if lname.endswith(".kaggle-partial") or lname.endswith(".part") or lname.endswith(".zip"):
             continue
         if "moss_image" in lname or "qwen" in lname or "flux2" in lname:
             continue
         rel_parts = extra.relative_to(dl_path).parts
         rel_lower = [p.lower() for p in rel_parts]
-        if "ema_snapshots" in rel_lower or "resume_latest" in rel_lower:
+        if "ema_snapshots" in rel_lower or "resume_latest" in rel_lower or "snapshots" in rel_lower or ".helper_share" in rel_lower:
+            continue
+        if any(seg.endswith("-state") for seg in rel_lower[:-1]):
             continue
         try:
             fsize = extra.stat().st_size
@@ -3726,6 +3912,75 @@ def _scan_dir_progress(target_dir: Path) -> tuple:
     return cnt, total_b
 
 
+_KAGGLE_OUTPUT_MANIFEST_PROBE = """
+import json, re, sys
+target_id = (sys.argv[1] or "").strip()
+pat = (sys.argv[2] or "").strip()
+owner, slug = target_id.split("/", 1)
+rx = re.compile(pat) if pat else None
+from kaggle.api.kaggle_api_extended import KaggleApi
+from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+
+api = KaggleApi()
+api.authenticate()
+items = []
+page_token = ""
+with api.build_kaggle_client() as client:
+    for _ in range(25):
+        req = ApiListKernelSessionOutputRequest()
+        req.user_name = owner
+        req.kernel_slug = slug
+        req.page_size = 200
+        if page_token:
+            req.page_token = page_token
+        resp = client.kernels.kernels_api_client.list_kernel_session_output(req)
+        files = getattr(resp, "files", None) or []
+        for f in files:
+            fn = str(getattr(f, "file_name", None) or getattr(f, "fileName", None) or getattr(f, "name", "") or "").strip()
+            url = str(getattr(f, "url", "") or "").strip()
+            sz = int(getattr(f, "total_bytes", None) or getattr(f, "totalBytes", None) or getattr(f, "size", 0) or 0)
+            if not fn or not url:
+                continue
+            if rx is not None and not rx.search(fn):
+                continue
+            items.append({"file_name": fn.lstrip("/"), "url": url, "size": max(0, sz)})
+        next_tok = str(getattr(resp, "next_page_token", None) or getattr(resp, "nextPageToken", "") or "").strip()
+        if not next_tok or next_tok == page_token:
+            break
+        page_token = next_tok
+print(json.dumps({"ok": True, "files": items}), flush=True)
+""".strip()
+
+
+def _probe_kaggle_output_manifest(kernel_id: str, pattern: str | None, cli: dict, env: dict) -> list:
+    """当本地存在真实 Kaggle Python 环境时，查询云端输出精确清单、大小与直链，否则安全回退 []。"""
+    if "/" not in str(kernel_id or ""):
+        return []
+    kaggle_py = _resolve_kaggle_python_exe(cli)
+    if not kaggle_py:
+        return []
+    try:
+        res = subprocess.run(
+            [kaggle_py, "-u", "-c", _KAGGLE_OUTPUT_MANIFEST_PROBE, kernel_id, pattern or ""],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=env,
+            creationflags=NO_WINDOW,
+        )
+        if res.returncode != 0:
+            return []
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip().startswith("{")]
+        data = json.loads(lines[-1]) if lines else {}
+        if not isinstance(data, dict) or not data.get("ok"):
+            return []
+        return [x for x in (data.get("files") or []) if isinstance(x, dict) and x.get("file_name") and x.get("url")]
+    except Exception:
+        return []
+
+
 def pull_and_extract_kaggle_outputs(
     kernel_id: str,
     lora_name: str,
@@ -3735,11 +3990,12 @@ def pull_and_extract_kaggle_outputs(
     cli_info: dict = None,
     kaggle_json_path: Path = None,
     on_log=None,
+    on_progress=None,
     pull_scope: str = "comfy",
     cancel_event=None,
     on_proc=None,
 ) -> dict:
-    """调用 Kaggle CLI 按需精准拉回云端成品权重（避开数 GB 断点/快照），支持实时下载体积监控、强制中止与旧版任务回退。"""
+    """调用 Kaggle 输出清单/CLI 按需精准拉回云端成品权重，支持精确总大小进度、.part HTTP Range 断点续传与强制中止。"""
     if _is_cancelled(cancel_event):
         return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
     cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
@@ -3755,6 +4011,111 @@ def pull_and_extract_kaggle_outputs(
         scope = "comfy"
     env = _build_kaggle_env(kaggle_json_path)
 
+    def _pull_via_resumable_manifest(pat: str | None) -> tuple:
+        """尝试通过直连预签名清单执行精确体积进度与 .part Range 续传；返回 (status: 'ok'|'cancelled'|'fallback', files_or_empty)。"""
+        manifest = _probe_kaggle_output_manifest(kernel_id, pat, cli, env)
+        if not manifest:
+            return "fallback", []
+
+        dl_root_resolved = dl_dir.resolve()
+        staged_items = []
+        for entry in manifest:
+            rel_s = str(entry.get("file_name") or "").replace("\\", "/").lstrip("/")
+            if not rel_s:
+                continue
+            cand = (dl_dir / rel_s).resolve()
+            if dl_root_resolved not in cand.parents and cand != dl_root_resolved:
+                continue
+            staged_items.append({
+                "rel": rel_s,
+                "dest": cand,
+                "url": str(entry.get("url") or "").strip(),
+                "size": max(0, int(entry.get("size") or 0)),
+            })
+        if not staged_items:
+            return "fallback", []
+
+        grand_total = sum(x["size"] for x in staged_items)
+        initial_got = 0
+        for it in staged_items:
+            d, sz = it["dest"], it["size"]
+            p = d.with_name(d.name + ".part")
+            if d.is_file() and d.stat().st_size > 0 and (sz == 0 or d.stat().st_size == sz):
+                initial_got += d.stat().st_size
+            elif p.is_file():
+                psz = p.stat().st_size
+                initial_got += min(psz, sz) if sz > 0 else psz
+
+        stage_hdr = (
+            f"正在断点拉回 {lora_name} 云端产物（共 {len(staged_items)} 个，总计 {format_bytes_human(grand_total)}）"
+            if grand_total > 0
+            else f"正在断点拉回 {lora_name} 云端产物（共 {len(staged_items)} 个）"
+        )
+        if on_log:
+            on_log(f"[Kaggle 断点直连] 探测到 {len(staged_items)} 个目标产物（总计 {format_bytes_human(grand_total)}）...\n")
+        if on_progress:
+            on_progress({
+                "stage": stage_hdr,
+                "detail": f"已有完成/断点：{format_bytes_human(initial_got)}",
+                "downloaded": initial_got,
+                "total": grand_total,
+                "byte_label": "已拉回",
+            })
+
+        proxy = detect_system_proxy_url()
+        completed_b = 0
+        n_files = len(staged_items)
+        for idx, it in enumerate(staged_items, start=1):
+            if _is_cancelled(cancel_event):
+                return "cancelled", []
+            dest = it["dest"]
+            sz = it["size"]
+            pending_base = 0
+            for later in staged_items[idx:]:
+                ld, lsz = later["dest"], later["size"]
+                lp = ld.with_name(ld.name + ".part")
+                if ld.is_file() and ld.stat().st_size > 0 and (lsz == 0 or ld.stat().st_size == lsz):
+                    pending_base += ld.stat().st_size
+                elif lp.is_file():
+                    lpsz = lp.stat().st_size
+                    pending_base += min(lpsz, lsz) if lsz > 0 else lpsz
+
+            def _file_prog(got_f: int, tot_f: int, fn: str):
+                if on_progress is None:
+                    return
+                tot_show = max(grand_total, completed_b + got_f + pending_base) if (grand_total > 0 or tot_f > 0) else 0
+                got_show = min(tot_show, completed_b + got_f + pending_base) if tot_show > 0 else (completed_b + got_f)
+                ft_txt = format_bytes_human(tot_f) if tot_f > 0 else "未知"
+                on_progress({
+                    "stage": stage_hdr,
+                    "detail": f"[{idx}/{n_files}] {fn} ({format_bytes_human(got_f)} / {ft_txt})",
+                    "downloaded": got_show,
+                    "total": tot_show,
+                    "byte_label": "已拉回",
+                })
+
+            dl_res = download_file_resumable(
+                [it["url"]],
+                dest,
+                expected_size=sz,
+                proxy_url=proxy,
+                on_progress=_file_prog,
+                on_log=on_log,
+                cancel_event=cancel_event,
+                chunk_size=1024 * 1024,
+                max_retries=2,
+                timeout=45,
+            )
+            if dl_res.get("cancelled") or _is_cancelled(cancel_event):
+                return "cancelled", []
+            if not dl_res.get("ok"):
+                if on_log:
+                    on_log(f"  ↳ 直连拉回失败 ({it['rel']}: {dl_res.get('error')})，回退 Kaggle CLI 模式...\n")
+                return "fallback", []
+            completed_b += int(dl_res.get("bytes") or sz or 0)
+
+        return "ok", staged_items
+
     def _handle_pull_cancelled() -> dict:
         _clean_partial_and_empty_downloads(dl_dir, lora_out_dir)
         if on_log:
@@ -3769,8 +4130,8 @@ def pull_and_extract_kaggle_outputs(
             cmd.extend(["--page-size", "200"])
             if pattern:
                 cmd.extend(["--file-pattern", pattern])
+        pat_desc = f"过滤规则={scope}" if (use_paging_flags and pattern) else "全量输出"
         if on_log:
-            pat_desc = f"过滤规则={scope}" if (use_paging_flags and pattern) else "全量输出"
             on_log(f"[Kaggle 拉回] 正在下载 {kernel_id} 云端产物 ({pat_desc}) 到 {dl_dir}...\n")
 
         extra_kw = {}
@@ -3780,19 +4141,31 @@ def pull_and_extract_kaggle_outputs(
             extra_kw["on_proc"] = on_proc
 
         mon_stop = threading.Event()
-        if on_log is not None:
+        if on_log is not None or on_progress is not None:
             init_cnt, init_b = _scan_dir_progress(dl_dir)
 
             def _watch_dl():
                 start_ts = time.monotonic()
                 last_bytes = init_b
+                last_prog_bytes = init_b
                 last_emit = start_ts
-                while not mon_stop.wait(2.5):
+                last_prog_emit = start_ts
+                while not mon_stop.wait(0.5):
                     if _is_cancelled(cancel_event):
                         break
                     cur_cnt, cur_b = _scan_dir_progress(dl_dir)
                     now = time.monotonic()
-                    if cur_b > last_bytes or (now - last_emit >= 15.0):
+                    if on_progress is not None and (cur_b > last_prog_bytes or (now - last_prog_emit >= 1.0)):
+                        last_prog_bytes = cur_b
+                        last_prog_emit = now
+                        on_progress({
+                            "stage": f"正在拉回 {kernel_id} 云端产物 ({pat_desc})",
+                            "detail": f"已落盘 {cur_cnt} 个文件 | 当前累计 {cur_b / (1024**2):.2f} MB",
+                            "downloaded": cur_b,
+                            "total": 0,
+                            "byte_label": "已拉回",
+                        })
+                    if on_log is not None and (cur_b > last_bytes or (now - last_emit >= 15.0)):
                         last_bytes = cur_b
                         last_emit = now
                         on_log(
@@ -3813,6 +4186,24 @@ def pull_and_extract_kaggle_outputs(
                 t_watch.join(timeout=0.5)
 
     pattern = build_kaggle_pull_file_pattern(scope)
+    manifest_status, _ = _pull_via_resumable_manifest(pattern)
+    if manifest_status == "cancelled":
+        return {"ok": False, "cancelled": True, "resumable": True, "error": "已中止拉回（已保留 .part 断点，下次将自动续传）。"}
+    if manifest_status == "ok":
+        res_m = extract_kaggle_outputs_from_dir(
+            dl_dir,
+            lora_name=lora_name,
+            output_dir=output_dir,
+            comfy_models_dir=comfy_models_dir,
+            copy_to_comfy=copy_to_comfy,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
+        if res_m.get("cancelled") or _is_cancelled(cancel_event):
+            return {"ok": False, "cancelled": True, "resumable": True, "error": "已中止拉回（已保留 .part 断点，下次将自动续传）。"}
+        if res_m.get("ok"):
+            return res_m
+
     rc, out = _invoke_output(pattern, use_paging_flags=bool(pattern))
     if rc == -99 or _is_cancelled(cancel_event):
         return _handle_pull_cancelled()
@@ -4028,12 +4419,55 @@ def export_manual_upload_bundle(
     use_url_direct = (ds_source in ("url", "r2") and bool(ext_url))
 
     payload = build_cloud_config_payload(cleaned_params, cloud_opts)
-    nb_obj = _build_configured_notebook_json(
-        PROJECT_ROOT / "notebooks" / "kaggle_moss_lora_training.ipynb",
-        payload,
-        raw_params,
-    )
-    nb_path = base_out / f"kaggle_moss_lora_{safe_name}.ipynb"
+    if payload.get("engine") == "fizgig":
+        fam = payload.get("model_family", "anima")
+        injected_code = inject_cloud_config_into_script(PROJECT_ROOT / "train_fizgig_cloud.py", payload)
+        nb_obj = {
+            "cells": [
+                {
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": [
+                        f"# Lohnaz Trainer · Fizgig ({fam}) Kaggle Notebook (`{lora_name}`)\n\n"
+                        "1. Settings -> Accelerator = **GPU T4 x2** (or T4 x1), Internet = **ON**.\n"
+                        "2. Click **Run All** to train and package `<lora_name>_lora_results.zip`.\n"
+                    ],
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {"_kg_hide-input": True, "jupyter": {"source_hidden": True}, "tags": ["hide-input"]},
+                    "outputs": [],
+                    "source": [f"%%writefile /kaggle/working/train_fizgig_cloud.py\n{injected_code}"],
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {},
+                    "outputs": [],
+                    "source": [
+                        "import subprocess, sys\n"
+                        "rc = subprocess.call([sys.executable, '-u', '/kaggle/working/train_fizgig_cloud.py'])\n"
+                        "if rc != 0:\n"
+                        "    raise RuntimeError(f'train_fizgig_cloud.py exited with code {rc}')\n"
+                    ],
+                },
+            ],
+            "metadata": {
+                "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                "language_info": {"name": "python", "version": "3.10.0"},
+            },
+            "nbformat": 4,
+            "nbformat_minor": 4,
+        }
+        nb_path = base_out / f"kaggle_fizgig_{fam}_{safe_name}.ipynb"
+    else:
+        nb_obj = _build_configured_notebook_json(
+            PROJECT_ROOT / "notebooks" / "kaggle_moss_lora_training.ipynb",
+            payload,
+            raw_params,
+        )
+        nb_path = base_out / f"kaggle_moss_lora_{safe_name}.ipynb"
     nb_path.write_text(json.dumps(nb_obj, indent=1, ensure_ascii=False), encoding="utf-8")
 
     if use_hf_direct or use_url_direct:

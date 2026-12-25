@@ -1,16 +1,16 @@
 ﻿# ==============================================================================
-# OpenMOSS MOSS-Image Windows Local Training Launcher
+# Lohnaz Trainer Windows Local Training Launcher
 # Target Hardware: NVIDIA GeForce RTX 4070 Laptop / 4060 / 3060 (8GB - 16GB VRAM)
 # Compatible with Windows PowerShell 5.1 and PowerShell 7+
 # ==============================================================================
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = "OpenMOSS MOSS-Image Local LoRA Trainer"
+$Host.UI.RawUI.WindowTitle = "Lohnaz Trainer Local LoRA Trainer"
 
 $projectRoot = (Get-Item $PSScriptRoot\..).FullName
 Set-Location $projectRoot
 
-$appVersion = "1.10.7"
+$appVersion = "2.0.0"
 $versionFile = Join-Path $projectRoot "VERSION"
 if (Test-Path $versionFile) {
     $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()
@@ -18,7 +18,7 @@ if (Test-Path $versionFile) {
 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host ">>> OpenMOSS MOSS-Image Local LoRA Training Launcher v$appVersion (Windows CLI) <<<" -ForegroundColor Green
+Write-Host ">>> Lohnaz Trainer Local LoRA Training Launcher v$appVersion (Windows CLI) <<<" -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
 # 1. 自动发现可用的高性能 PyTorch Python (venv -> COMFYUI_PYTHON -> detect_env.py -> 系统 python)

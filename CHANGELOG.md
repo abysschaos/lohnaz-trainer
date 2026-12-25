@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [2.0.0] - 2026-12-25
+
+### Added
+- **Lohnaz Trainer 2.0 多引擎架构与二维插件注册表（[`core/engines/`](core/engines/)）**：以 `(model_family, engine_id)` 解耦管理模型家族与训练引擎，原生支持 **MOSS-Image (5B / Kohaku)**、**Anima (2B / Fizgig)** 与 **Krea 2 (12.9B / Fizgig)**，并预留 `Qwen-Image 2.1` 规划槽位。
+- **双色护眼 UI 原地瞬时换肤（暗色 Mocha & 低眩光浅色纸感主题，[`ui/theme.py`](ui/theme.py) / [`ui/app.py`](ui/app.py) / [`ui/widgets.py`](ui/widgets.py) / [`ui/monitor_panel.py`](ui/monitor_panel.py)）**：顶栏新增分段切换开关（`🌙 暗色` | `☀️ 浅色`），内置柔和护眼的浅色纸感 `LIGHT_PALETTE`（避免纯白眩光与刺眼对比）与 `DARK_PALETTE`；采用原地控件树重着色架构（零控件销毁重建、零闪烁），同步支持 Windows 10/11 原生 DWM 标题栏亮暗联动与 `local_config.json` `ui_theme` 持久化，完整保留当前页签、滚动位置、Loss 曲线、控制台日志、预设高亮与训练态。
+- **全新 Tab 1【🏠 总工作台】（[`ui/tab_help.py`](ui/tab_help.py)）**：整合生态切换、四步新手引导通道、分引擎独立自检中心与日志/排障导出入口。
+- **Fizgig `Anima (2B)` 与 `Krea 2 (12.9B)` 本地与云端全闭环（[`train_fizgig_local.py`](train_fizgig_local.py) / [`train_fizgig_cloud.py`](train_fizgig_cloud.py) / [`core/engines/fizgig_adapter.py`](core/engines/fizgig_adapter.py)）**：
+  - 本地支持单卡与双卡 Training Share 协同训练、TOML 编译与 `ConfigSanitizer` 验真、Krea 2 `int8_convrot` 文本编码器拦截、8G/12G/15G 显存降档护盾（8GB 禁用无法 block-swap 的 `nf4`，改为 `int8 + blocks_to_swap=-1 + compile_mode=off + adamw8bit`）、自然语言图集体检与 `krea2_8g_swapped` / `krea2_style_lokr` 预设；
+  - 云端新增单文件自包含（纯标准库顶层导入）`train_fizgig_cloud.py`，自动锁定容器原生 GPU PyTorch 版本防覆盖、兼容 `train.jsonl` 与 `.txt` 双格式标注提取、内置 T4 (`sm75`) Krea 2 分辨率/精度自适应护栏、`/tmp/fizgig_cloud` 冷热存储分离、四源图集拉取、`CloudTrainingShareCoordinator` 双卡协同、超时自动存盘保护与 `-comfy.safetensors` 打包。
+- **全链路可视化外部进度条与 HTTP Range `.part` 断点续传（[`core/wheel_cache.py`](core/wheel_cache.py) / [`core/env_manager.py`](core/env_manager.py) / [`core/model_downloader.py`](core/model_downloader.py) / [`core/updater.py`](core/updater.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py)）**：覆盖 Python wheel、底层引擎源码归档、底模权重、Anima 分词器辅助文件及 Kaggle 成品拉回，并支持分引擎完全物理隔离的 `runtime/engines/<engine>/venv` 与可选一键补装系统编译工具链（MSVC / Windows SDK / CUDA Toolkit）。
+- **全链路脱敏轮转日志与排障导出（[`core/diagnostics_logger.py`](core/diagnostics_logger.py)）**：启动自动初始化 UTF-8 轮转日志（`logs/app.log`、`logs/errors.log`、`logs/crash_reports/`）、全局异常捕获、隐私字段自动脱敏与排障包 `.zip` 一键导出。
+
+### Changed
+- **项目与 GitHub 仓库正式更名为 Lohnaz Trainer（`abysschaos/lohnaz-trainer`）**：默认检查更新仓库切换至 `abysschaos/lohnaz-trainer` 并保留 `abysschaos/kaggle-moss-lora-pipeline` 自动回退兼容；原生启动器升级为 `Lohnaz_Trainer.exe` 并同步输出兼容副本 `MOSS_LoRA_Trainer.exe`。
+- **双引擎 Kaggle 云端路由（[`core/kaggle_bridge.py`](core/kaggle_bridge.py)）**：Kohaku 保持走 `train_moss.py`，Fizgig 自动路由至 `train_fizgig_cloud.py`（支持脚本、交互式 Notebook 与免 API 导出包），并在拉回阶段过滤 `snapshots/`、`.helper_share/` 与 `*-state/` 内部权重。
+
+### Fixed
+- **修复 Fizgig `anima/driver.py` 缺失 `FIZGIG_ANIMA_HELPER_DIR` 触发 `KeyError` 的缺陷**：注入幂等 `_resolve_anima_helper_dir()` 补丁并支持 `.part` 断点自动补齐 5 个 Diffusers 分词器辅助文件至 `models/helpers/anima_diffusers/`。
+- **修复 Fizgig 本地与 Kaggle 双卡 T4 实机收尾导出及路径解析边界缺陷**：补齐 [`train_fizgig_local.py`](train_fizgig_local.py) `normalize_fizgig_options` 的 `output_dir` 透传；为 [`train_fizgig_cloud.py`](train_fizgig_cloud.py) `package_cloud_outputs` 增加 `metrics.jsonl` 与权重同路径 `resolve()` 保护（消除 `shutil.SameFileError`）；在 [`core/kaggle_bridge.py`](core/kaggle_bridge.py) `upload_kaggle_dataset` 与 `push_kaggle_kernel` 强制标准化绝对路径并过滤 Kaggle CLI 升级警告误判。
+- **修复文本弹窗与硬件诊断报告 Markdown 符号泄露、高 DPI 底部按钮裁切及窗口关闭异步定时器残留（[`ui/app.py`](ui/app.py) / [`ui/widgets.py`](ui/widgets.py) / [`ui/monitor_panel.py`](ui/monitor_panel.py)）**。
+
 ## [1.10.7] - 2026-12-08
 
 ### Security
@@ -490,36 +511,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.7...HEAD
-[1.10.7]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.6...v1.10.7
-[1.10.6]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.5...v1.10.6
-[1.10.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...v1.10.5
-[1.10.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...v1.10.4
-[1.10.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...v1.10.3
-[1.10.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...v1.10.2
-[1.10.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...v1.10.1
-[1.10.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...v1.10.0
-[1.9.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...v1.9.1
-[1.9.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.5...v1.9.0
-[1.8.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.4...v1.8.5
-[1.8.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.3...v1.8.4
-[1.8.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.2...v1.8.3
-[1.8.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.1...v1.8.2
-[1.8.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.0...v1.8.1
-[1.8.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.7.2...v1.8.0
-[1.7.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.7.1...v1.7.2
-[1.7.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.7.0...v1.7.1
-[1.7.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.6.0...v1.7.0
-[1.6.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.5.4...v1.6.0
-[1.5.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.5.3...v1.5.4
-[1.5.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.5.2...v1.5.3
-[1.5.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.5.1...v1.5.2
-[1.5.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.5.0...v1.5.1
-[1.5.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.4.0...v1.5.0
-[1.4.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.3.0...v1.4.0
-[1.3.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.2.2...v1.3.0
-[1.2.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.2.1...v1.2.2
-[1.2.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.2.0...v1.2.1
-[1.2.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/tag/v1.0.0
+[Unreleased]: https://github.com/abysschaos/lohnaz-trainer/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.7...v2.0.0
+[1.10.7]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.6...v1.10.7
+[1.10.6]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.5...v1.10.6
+[1.10.5]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.4...v1.10.5
+[1.10.4]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.3...v1.10.4
+[1.10.3]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.2...v1.10.3
+[1.10.2]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.1...v1.10.2
+[1.10.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.10.0...v1.10.1
+[1.10.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.9.1...v1.10.0
+[1.9.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.9.0...v1.9.1
+[1.9.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.5...v1.9.0
+[1.8.5]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.4...v1.8.5
+[1.8.4]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.3...v1.8.4
+[1.8.3]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.2...v1.8.3
+[1.8.2]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.1...v1.8.2
+[1.8.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.8.0...v1.8.1
+[1.8.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.7.2...v1.8.0
+[1.7.2]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.7.1...v1.7.2
+[1.7.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.7.0...v1.7.1
+[1.7.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.6.0...v1.7.0
+[1.6.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.5.4...v1.6.0
+[1.5.4]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.5.3...v1.5.4
+[1.5.3]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.5.2...v1.5.3
+[1.5.2]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.5.1...v1.5.2
+[1.5.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.2.2...v1.3.0
+[1.2.2]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/abysschaos/lohnaz-trainer/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/abysschaos/lohnaz-trainer/releases/tag/v1.0.0

@@ -140,10 +140,10 @@ SAVE_EVERY = 100                    # 每 N 步自动保存一次中间 checkpoi
 
 # 1. 克隆训练工程
 import os, subprocess, sys
-if not os.path.exists("kaggle-moss-lora-pipeline"):
-    !git clone https://github.com/abysschaos/kaggle-moss-lora-pipeline.git
+if not os.path.exists("lohnaz-trainer"):
+    !git clone https://github.com/abysschaos/lohnaz-trainer.git
 
-%cd kaggle-moss-lora-pipeline
+%cd lohnaz-trainer
 
 # 2. 调用云端训练引擎执行全自动训练
 cmd = [

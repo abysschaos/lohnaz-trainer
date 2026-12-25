@@ -1,5 +1,5 @@
 ﻿# ==============================================================================
-# OpenMOSS MOSS-Image 跨 PC 智能环境安装与复用引导脚本 (PowerShell 5.1+ 兼容)
+# Lohnaz Trainer 跨 PC 智能环境安装与复用引导脚本 (PowerShell 5.1+ 兼容)
 # 支持：
 #   1) 零重复优先检索已有 ComfyUI / Conda / AI 整合包 CUDA/XPU 环境 -> 隔离层补齐；
 #   2) 无系统 Python 纯净新机自动拉取独立 uv + 自带 Tkinter 的 Python 3.12 建包内 venv；
@@ -12,13 +12,13 @@ param(
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = "OpenMOSS MOSS-Image 跨 PC 智能环境配置工具"
+$Host.UI.RawUI.WindowTitle = "Lohnaz Trainer 跨 PC 智能环境配置工具"
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 
-$appVersion = "1.10.7"
+$appVersion = "2.0.0"
 $versionFile = Join-Path $projectRoot "VERSION"
 if (Test-Path $versionFile) {
     $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()
@@ -26,11 +26,11 @@ if (Test-Path $versionFile) {
 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  OpenMOSS MOSS-Image 本地/云端跨 PC 智能环境配置工具 (v$appVersion)" -ForegroundColor Green
+Write-Host "  Lohnaz Trainer 本地/云端跨 PC 智能环境配置工具 (v$appVersion)" -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
 # 1. 初始化资产标准目录
-foreach ($d in @("models\diffusion_models", "models\text_encoders", "models\vae", "dataset", "output", "KohakuMossTrainer", "runtime")) {
+foreach ($d in @("models\diffusion_models", "models\text_encoders", "models\vae", "models\loras", "dataset", "output", "KohakuMossTrainer", "Fizgig", "runtime")) {
     $full = Join-Path $projectRoot $d
     if (-not (Test-Path $full)) { New-Item -ItemType Directory -Path $full | Out-Null }
 }

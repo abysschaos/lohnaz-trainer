@@ -6,7 +6,7 @@
     优先读取环境变量 $env:GITHUB_TOKEN，若未配置则从本地 `git credential fill` 内存读取 GitHub 凭证（全程绝不输出或落盘密钥）。
     所有含中文的 JSON Payload 均严格转换为 UTF-8 字节流发送，彻底避免 PowerShell 5.1 默认编码乱码。
 .PARAMETER Repo
-    目标 GitHub 仓库（owner/repo），默认 abysschaos/kaggle-moss-lora-pipeline。
+    目标 GitHub 仓库（owner/repo），默认 abysschaos/lohnaz-trainer。
 .PARAMETER SyncMetadata
     同步更新仓库 Description、Homepage 与 Topics。
 .PARAMETER Tag
@@ -21,8 +21,10 @@
     控制 GitHub 将该 Release 标记为 Latest（true / false / legacy）。
 #>
 param(
-    [string]$Repo = "abysschaos/kaggle-moss-lora-pipeline",
+    [string]$Repo = "abysschaos/lohnaz-trainer",
+    [string]$LegacyRepo = "abysschaos/kaggle-moss-lora-pipeline",
     [switch]$SyncMetadata,
+    [switch]$PushGit,
     [string]$Tag = "",
     [string]$Title = "",
     [string]$NotesFile = "",
@@ -80,28 +82,55 @@ function Get-HttpStatusCode {
 }
 
 $token = Get-GitHubToken
+$gitBasicB64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("x-access-token:$token"))
 $authHeaders = @{
-    "User-Agent"           = "kaggle-moss-lora-pipeline-sync"
+    "User-Agent"           = "lohnaz-trainer-sync"
     "Accept"               = "application/vnd.github+json"
     "Authorization"        = "Bearer $token"
     "X-GitHub-Api-Version" = "2022-11-28"
 }
 $token = $null
 
-# 1. 同步 GitHub 仓库主页元数据与 Topics
+# 1. 同步 GitHub 仓库改名（旧仓自动迁移至新名）与主页元数据、Topics
 if ($SyncMetadata) {
-    Write-Host "[1/2] 正在同步仓库主页元数据 ($Repo)..." -ForegroundColor Cyan
+    Write-Host "[1/2] 正在检查仓库名称与同步主页元数据 ($Repo)..." -ForegroundColor Cyan
+    $targetNewName = ($Repo -split '/')[1]
     $metaPayload = @{
-        description = "OpenMOSS MOSS-Image (5B DiT) 本地消费级显卡 (6G~16G) 与 Kaggle 云端双轨 LoRA/DoRA/LoHa/LoKr 自动化训练管线（零黑框 GUI / 多子集配比 / 实时看板 / 暂停续炼）"
+        name        = $targetNewName
+        description = "Lohnaz Trainer — 多引擎 (KohakuMossTrainer / Fizgig) 本地消费级显卡与 Kaggle 双卡 T4 云端 LoRA/LoKr 训练控制台（支持 MOSS-Image 5B / Anima 2B / Krea 2 12.9B，深浅护眼双色 UI 与全链路断点续传）"
         homepage    = "https://github.com/$Repo/releases/latest"
     }
-    $updatedRepo = Invoke-GitHubJson -Method "PATCH" -Uri "https://api.github.com/repos/$Repo" -Headers $authHeaders -BodyObject $metaPayload
-    Write-Host "      Description 与 Homepage 已同步: $($updatedRepo.homepage)" -ForegroundColor Green
+    $patchTarget = $Repo
+    try {
+        Invoke-GitHubJson -Method "GET" -Uri "https://api.github.com/repos/$Repo" -Headers $authHeaders | Out-Null
+    } catch {
+        $code = Get-HttpStatusCode $_
+        if ($code -eq 404 -and $LegacyRepo -and ($LegacyRepo -ne $Repo)) {
+            Write-Host "      检测到目标仓库 $Repo 尚未改名，正在将旧仓库 $LegacyRepo 自动更名为 $targetNewName..." -ForegroundColor Yellow
+            $patchTarget = $LegacyRepo
+        } else {
+            throw
+        }
+    }
+    $updatedRepo = Invoke-GitHubJson -Method "PATCH" -Uri "https://api.github.com/repos/$patchTarget" -Headers $authHeaders -BodyObject $metaPayload
+    Write-Host "      仓库全名与 Homepage 已同步: $($updatedRepo.full_name) -> $($updatedRepo.homepage)" -ForegroundColor Green
+
+    try {
+        $curRemote = (& git remote get-url origin 2>$null)
+        if ($curRemote -and ($curRemote -match [regex]::Escape($LegacyRepo))) {
+            $newRemote = "https://github.com/$Repo.git"
+            & git remote set-url origin $newRemote
+            Write-Host "      本地 git remote origin 已同步切换至: $newRemote" -ForegroundColor Green
+        }
+    } catch { }
 
     $topicsPayload = @{
         names = @(
             "moss-image",
             "openmoss",
+            "anima",
+            "krea-2",
+            "fizgig",
             "lora-training",
             "dit",
             "flow-matching",
@@ -116,6 +145,22 @@ if ($SyncMetadata) {
     $updatedTopics = Invoke-GitHubJson -Method "PUT" -Uri "https://api.github.com/repos/$Repo/topics" -Headers $authHeaders -BodyObject $topicsPayload
     Write-Host ("      Topics 已同步 ({0} 个): {1}" -f $updatedTopics.names.Count, ($updatedTopics.names -join ", ")) -ForegroundColor Green
 }
+
+# 1.5 可选推送本地 main 分支与对应 Git Tag（确保创建 Release 前远端 Commit 与 Tag 100% 对齐）
+if ($PushGit) {
+    $pushRefs = @("main")
+    if ($Tag -and $Tag.Trim()) {
+        $pushRefs += $Tag.Trim()
+    }
+    Write-Host ("[Git] 正在推送本地提交与标签至 origin ({0})..." -f ($pushRefs -join ", ")) -ForegroundColor Cyan
+    & git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $gitBasicB64" push origin @pushRefs
+    if ($LASTEXITCODE -ne 0) {
+        $gitBasicB64 = $null
+        throw "git push 失败 (Exit=$LASTEXITCODE)，已中止后续 Release 创建以防标签错位。"
+    }
+    Write-Host "      本地分支与 Git Tag 已同步推送至 GitHub。" -ForegroundColor Green
+}
+$gitBasicB64 = $null
 
 # 2. 幂等创建/更新 GitHub Release 并上传附件
 if ($Tag -and $Tag.Trim()) {
