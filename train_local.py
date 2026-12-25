@@ -1,7 +1,6 @@
 import os
 import sys
 import re
-import glob
 import importlib.metadata
 import importlib.util
 import json

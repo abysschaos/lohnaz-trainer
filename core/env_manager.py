@@ -1,7 +1,6 @@
 """Cross-PC runtime discovery, zero-pollution overlay reuse, GPU/CUDA/XPU probing, safe cache paths, and uv isolation."""
 
 import ctypes
-import importlib.util
 import json
 import os
 import re
@@ -10,8 +9,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -1727,7 +1724,48 @@ def _bootstrap_fizgig_isolated_runtime(
     if rc_pkgs != 0:
         raise RuntimeError("Fizgig 独立环境依赖安装失败")
 
+    cleanup_runtime_install_caches(proj, on_log=on_log)
     return {"ok": True, "mode": "install_isolated", "engine_id": "fizgig", "train_python": str(venv_py), "wheel_tag": "cu128"}
+
+
+def cleanup_runtime_install_caches(project_root: Path = PROJECT_ROOT, on_log=None) -> int:
+    """独立环境全部安装成功后自动回收 runtime/wheel_cache 重复 .whl 包与 uv 临时残余（保留 uv hardlink archive）。"""
+    proj = Path(project_root).resolve() if project_root else PROJECT_ROOT.resolve()
+    freed_bytes = 0
+    wheel_dir = proj / "runtime" / "wheel_cache"
+    if wheel_dir.is_dir():
+        for item in list(wheel_dir.iterdir()):
+            try:
+                if item.is_file():
+                    freed_bytes += item.stat().st_size
+                    item.unlink(missing_ok=True)
+                elif item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+            except OSError:
+                pass
+        try:
+            wheel_dir.rmdir()
+        except OSError:
+            pass
+
+    uv_dir = proj / "runtime" / "uv_cache"
+    if uv_dir.is_dir():
+        for tmp_item in list(uv_dir.glob(".tmp*")):
+            try:
+                if tmp_item.is_dir():
+                    for f in tmp_item.rglob("*"):
+                        if f.is_file():
+                            freed_bytes += f.stat().st_size
+                    shutil.rmtree(tmp_item, ignore_errors=True)
+                elif tmp_item.is_file():
+                    freed_bytes += tmp_item.stat().st_size
+                    tmp_item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if freed_bytes > 0 and on_log:
+        on_log(f"[空间回收] 已自动清理安装期临时 wheel 缓存，释放磁盘空间 {format_bytes_human(freed_bytes)}。\n")
+    return freed_bytes
 
 
 def _bootstrap_cloud_lightweight_venv(
@@ -1969,6 +2007,7 @@ def bootstrap_local_runtime(
     if trainer_dir is not None and (Path(trainer_dir) / "pyproject.toml").is_file():
         ensure_kohakumoss_editable_metadata(str(venv_py), Path(trainer_dir), proj, on_log=on_log)
 
+    cleanup_runtime_install_caches(proj, on_log=on_log)
     return {"ok": True, "mode": "install_isolated", "engine_id": "kohaku", "train_python": str(venv_py), "wheel_tag": wheel_tag}
 
 

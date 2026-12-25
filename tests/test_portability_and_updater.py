@@ -1,11 +1,9 @@
 """Unit tests for v1.10.0 cross-PC portability, extra_model_paths.yaml, model downloader, safe cache env, dual-interpreter CLI, cloud alignment, and GUI updater."""
 
-import functools
 import hashlib
 import http.server
 import json
 import os
-import re
 import socketserver
 import subprocess
 import sys
@@ -30,7 +28,6 @@ from core import (
     check_app_update,
     download_and_verify_release_zip,
     download_model_file,
-    find_kaggle_cli,
     generate_apply_update_script,
     get_safe_ascii_cache_env,
     is_newer_version,

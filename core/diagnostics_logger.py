@@ -3,7 +3,6 @@
 import datetime as _dt
 import json
 import logging
-import os
 import platform
 import re
 import sys

@@ -1,7 +1,6 @@
 """Regression tests covering Fizgig dependency parity, Doctor 1-click runtime install, engine update routing, and UI/High-DPI audits."""
 
 import inspect
-import json
 import sys
 import tempfile
 import tkinter as tk

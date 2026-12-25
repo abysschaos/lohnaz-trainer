@@ -8,7 +8,6 @@
 - Tab 5 模型家族过滤与复位
 """
 
-import os
 import sys
 import tempfile
 import tkinter as tk
@@ -31,7 +30,6 @@ from core import (
     get_model_catalog_for_family,
     register_adapter,
     save_task_profile,
-    unregister_adapter,
 )
 from ui.app import ModernLocalTrainerGUI
 from ui.controllers import EngineController, ProfileController, UpdateController

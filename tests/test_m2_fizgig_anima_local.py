@@ -1,6 +1,5 @@
 """M2 Unit & CLI Smoke Tests: Anima 2B (Fizgig) local single-GPU & dual-GPU Training Share loop."""
 
-import argparse
 import importlib
 import json
 import shutil

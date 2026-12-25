@@ -503,13 +503,13 @@ class TaskProfilesTests(unittest.TestCase):
                     pass
 
     def test_no_undefined_names_in_ui_and_core_modules(self):
-        """静态 AST 守卫：确保 ui/ 与 core/ 全模块不存在未导入/未定义符号（防止类似 NameError）。"""
-        import ui.app as ui_app
+        """静态 AST 守卫：确保 ui/（含 controllers/）与 core/（含 engines/）全模块不存在未导入/未定义符号。"""
+        import ui.controllers.profile_controller as profile_ctrl_mod
 
-        self.assertTrue(callable(getattr(ui_app, "sanitize_profile_id", None)))
+        self.assertTrue(callable(getattr(profile_ctrl_mod, "sanitize_profile_id", None)))
 
         builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__", "__spec__"}
-        targets = sorted((PROJECT_ROOT / "ui").glob("*.py")) + sorted((PROJECT_ROOT / "core").glob("*.py"))
+        targets = sorted((PROJECT_ROOT / "ui").rglob("*.py")) + sorted((PROJECT_ROOT / "core").rglob("*.py"))
         targets.append(PROJECT_ROOT / "gui_local.py")
 
         undefined_hits = []

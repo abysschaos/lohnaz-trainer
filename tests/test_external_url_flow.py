@@ -29,7 +29,6 @@ from core import (
     cleanup_workspace_staging,
     derive_interactive_kernel_slug,
     detect_system_proxy_url,
-    diagnose_kaggle_queue_blockers,
     extract_kaggle_outputs_from_dir,
     fetch_kaggle_kernel_status,
     generate_r2_presigned_url,

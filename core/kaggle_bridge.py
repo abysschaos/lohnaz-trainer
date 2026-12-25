@@ -1455,7 +1455,7 @@ def upload_kaggle_dataset(
                 return False, "已由用户手动停止上传。"
             exists = False
 
-        notes = (version_notes or "Sync dataset from MOSS LoRA Trainer GUI").strip()
+        notes = (version_notes or "Sync dataset from Lohnaz Trainer GUI").strip()
 
         def _is_op_success(exit_code: int, text: str, err_text: str) -> bool:
             if exit_code != 0:
@@ -2157,7 +2157,7 @@ def upload_dataset_to_hf_repo(
                 f"正在同步至私有仓库 `{repo_norm}`" + (f" (子目录: {clean_sub})" if clean_sub else "") + "...\n"
             )
 
-        commit_msg = f"Sync {stats['images']} images from MOSS LoRA Trainer GUI"
+        commit_msg = f"Sync {stats['images']} images from Lohnaz Trainer GUI"
         use_inproc_mock = _has_in_memory_mock_hf_hub()
         py_hf = "" if use_inproc_mock else _resolve_hf_hub_python(cancel_event=cancel_event)
         if _is_cancelled(cancel_event):
@@ -2676,11 +2676,6 @@ def inject_cloud_config_into_script(source_script: Path, config_payload: dict) -
         raise RuntimeError(f"脚本 {source_script} 中缺少 '{marker}' 注入锚点，请先同步最新云端训练脚本。")
     serialized = json.dumps(config_payload, ensure_ascii=False)
     return src_text.replace(marker, f"CLOUD_GUI_CONFIG_JSON = {repr(serialized)}", 1)
-
-
-def inject_cloud_config_into_train_moss(source_script: Path, config_payload: dict) -> str:
-    """向后兼容别名：注入 train_moss.py 的 CLOUD_GUI_CONFIG_JSON 占位符。"""
-    return inject_cloud_config_into_script(source_script, config_payload)
 
 
 def _prepare_kernel_stage_dir(

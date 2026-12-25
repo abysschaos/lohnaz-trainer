@@ -31,7 +31,6 @@ from core import (
     discover_python_candidates,
     get_adapter,
     get_local_fizgig_version,
-    get_model_catalog_for_family,
     install_fizgig_from_local_copy,
     is_fizgig_ready,
     probe_models_for_family,

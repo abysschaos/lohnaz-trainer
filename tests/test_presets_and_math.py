@@ -31,15 +31,12 @@ from core.kaggle_bridge import _copy_image_txt_pairs, build_cloud_config_payload
 from core.presets import (
     ADVANCED_DEFAULTS,
     CLOUD_T4X2_OVERRIDES,
-    DEFAULT_LEGACY_TRIGGERS,
-    DEFAULT_PLACEHOLDER_LORA_NAMES,
     MIN_RECOMMENDED_STEPS_LOKR,
     MIN_RECOMMENDED_STEPS_MULTI,
     MIN_RECOMMENDED_STEPS_SINGLE,
     PRESET_ORDER,
     PRESETS,
     get_preset_by_id,
-    recommend_min_steps,
     recommend_save_every_and_ema,
     resolve_preset_for_target,
 )

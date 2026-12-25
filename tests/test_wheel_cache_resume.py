@@ -377,6 +377,30 @@ class TestWheelCacheResume(unittest.TestCase):
             root.destroy()
             gc.collect()
 
+    def test_cleanup_runtime_install_caches_reclaims_wheels_and_preserves_uv_archive(self):
+        from core.env_manager import cleanup_runtime_install_caches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            wdir = proj / "runtime" / "wheel_cache"
+            uv_tmp = proj / "runtime" / "uv_cache" / ".tmpABC123"
+            uv_arch = proj / "runtime" / "uv_cache" / "archive-v0"
+            wdir.mkdir(parents=True)
+            uv_tmp.mkdir(parents=True)
+            uv_arch.mkdir(parents=True)
+            (wdir / "torch-2.10.0.whl").write_bytes(b"W" * 4096)
+            (uv_tmp / "partial.bin").write_bytes(b"T" * 1024)
+            keep_dll = uv_arch / "c10.dll"
+            keep_dll.write_bytes(b"HARDLINKED")
+
+            logs = []
+            freed = cleanup_runtime_install_caches(proj, on_log=logs.append)
+            self.assertEqual(freed, 5120)
+            self.assertFalse(wdir.exists())
+            self.assertFalse(uv_tmp.exists())
+            self.assertTrue(keep_dll.is_file())
+            self.assertTrue(any("空间回收" in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

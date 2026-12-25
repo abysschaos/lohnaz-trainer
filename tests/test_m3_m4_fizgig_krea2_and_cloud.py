@@ -6,7 +6,6 @@ import argparse
 import ast
 import gc
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.engines import FizgigKrea2Adapter, get_adapter
+from core.engines import FizgigKrea2Adapter
 from core.env_manager import probe_host_system_toolchains
 from core.kaggle_bridge import (
     build_cloud_config_payload,

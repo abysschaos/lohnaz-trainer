@@ -18,7 +18,6 @@ from core import (
     get_adapter,
     get_local_fizgig_version,
     install_fizgig_web_deps,
-    list_engines_for_family,
     list_model_families,
     list_task_profiles,
     open_in_explorer,

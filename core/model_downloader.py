@@ -1,7 +1,6 @@
 """Hugging Face & CN mirror resumable downloader for MOSS-Image Transformer, Qwen3.5-9B TE, and FLUX.2 VAE."""
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 import urllib.error
 import urllib.request
 from pathlib import Path
